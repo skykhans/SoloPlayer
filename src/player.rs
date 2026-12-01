@@ -1398,6 +1398,17 @@ impl Player {
                 .absolute()
                 .size_full(),
             )
+            .when(slider == Slider::Volume && interactive, |this| {
+                this.on_scroll_wheel(cx.listener(
+                    |player, event: &gpui::ScrollWheelEvent, _, cx| {
+                        let dy = f32::from(event.delta.pixel_delta(px(1.0)).y);
+                        if dy != 0.0 {
+                            player.change_volume(player.volume + f64::from(dy.signum()) * 5.0, cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+            })
             .when(interactive, |this| {
                 this.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
@@ -1579,13 +1590,6 @@ impl Player {
                 OpenLink,
                 true,
             ))
-            .child(action_button(
-                "stop",
-                Icon::Stop,
-                "停止 · X",
-                Stop,
-                self.has_source(),
-            ))
             .when(photo, |this| this.child(self.rotation_buttons()));
         let playback = div()
             .flex()
@@ -1624,6 +1628,13 @@ impl Player {
                 .h(px(42.0))
                 .rounded_full(),
             )
+            .child(action_button(
+                "stop",
+                Icon::Stop,
+                "停止 · X",
+                Stop,
+                self.has_source(),
+            ))
             .when(!photo, |this| {
                 this.child(action_button(
                     "forward",
@@ -1845,6 +1856,13 @@ impl Render for Player {
                 },
                 self.actual_size && preview.is_none(),
             ))
+        } else if self.error.is_none()
+            && self
+                .slide
+                .as_ref()
+                .is_some_and(|slide| slide.loading_notice_at.is_some())
+        {
+            stage
         } else {
             let (symbol, heading, detail) = if let Some(error) = &self.error {
                 ("!", "无法播放", error.clone())

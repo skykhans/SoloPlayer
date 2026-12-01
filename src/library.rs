@@ -250,22 +250,23 @@ impl Queue {
         }
     }
 
-    pub fn move_item(&mut self, from: usize, direction: isize) {
-        if let Some(to) = from
-            .checked_add_signed(direction)
-            .filter(|&to| to < self.items.len())
-        {
-            self.items.swap(from, to);
-            self.current = self.current.map(|current| {
-                if current == from {
-                    to
-                } else if current == to {
-                    from
-                } else {
-                    current
-                }
-            });
+    pub fn move_item(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
         }
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        self.current = self.current.map(|current| {
+            if current == from {
+                to
+            } else if from < current && current <= to {
+                current - 1
+            } else if to <= current && current < from {
+                current + 1
+            } else {
+                current
+            }
+        });
     }
 
     pub fn remove(&mut self, index: usize) {
@@ -418,6 +419,31 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_items_preserves_the_current_media_and_updates_playback_order() {
+        let mut queue = Queue {
+            items: ["a.mp3", "b.mp4", "c.png", "d.flac"]
+                .map(|name| Source::File(name.into()))
+                .into(),
+            current: Some(1),
+            ..Queue::default()
+        };
+
+        queue.move_item(0, 3);
+        assert_eq!(queue.current, Some(0));
+        assert_eq!(queue.items[0].label(), "b.mp4");
+        assert_eq!(queue.items[3].label(), "a.mp3");
+
+        queue.move_item(3, 0);
+        assert_eq!(queue.current, Some(1));
+        assert_eq!(queue.items[1].label(), "b.mp4");
+
+        queue.move_item(1, 2);
+        assert_eq!(queue.current, Some(2));
+        assert_eq!(queue.items[2].label(), "b.mp4");
+        assert_eq!(queue.items[queue.next(1, true).unwrap()].label(), "d.flac");
+    }
 
     #[test]
     fn playback_modes_distinguish_end_of_media_from_manual_navigation() {

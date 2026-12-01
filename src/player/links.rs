@@ -55,7 +55,7 @@ impl Player {
         }
     }
 
-    fn play_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn play_typed_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.links.as_ref().unwrap();
         let text = input.read(cx).text.trim().to_owned();
         let Some(source) = Source::from_link(&text) else {
@@ -65,6 +65,16 @@ impl Player {
             });
             return;
         };
+        self.play_link(text, source, window, cx);
+    }
+
+    fn play_link(
+        &mut self,
+        text: String,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.remember_link(text);
         self.close_links(window, cx);
         let index = self.queue.add(source.clone());
@@ -96,7 +106,7 @@ impl Player {
                 match event.keystroke.key.as_str() {
                     "escape" => player.close_links(window, cx),
                     "enter" if player.links.as_ref().unwrap().read(cx).marked.is_none() => {
-                        player.play_link(window, cx)
+                        player.play_typed_link(window, cx)
                     }
                     "v" if event.keystroke.modifiers.secondary() => {
                         player.paste_link(false, window, cx)
@@ -157,7 +167,7 @@ impl Player {
                                 .child("播放")
                                 .when(can_play, |this| {
                                     this.on_click(cx.listener(|player, _, window, cx| {
-                                        player.play_link(window, cx)
+                                        player.play_typed_link(window, cx)
                                     }))
                                 }),
                             ),
@@ -185,30 +195,29 @@ impl Player {
                             .when(self.library.pasted_links.is_empty(), |this| {
                                 this.child(div().text_sm().text_color(rgb(MUTED)).child("暂无记录"))
                             })
-                            .children(self.library.pasted_links.iter().enumerate().map(
+                            .children(self.library.pasted_links.iter().enumerate().filter_map(
                                 |(index, text)| {
+                                    let source = Source::from_link(text)?;
                                     let link = text.clone();
-                                    let selected = field.text == *text;
-                                    div()
-                                        .id(("pasted-link", index))
-                                        .px_2()
-                                        .py_2()
-                                        .rounded_md()
-                                        .text_sm()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(0x323032)))
-                                        .when(selected, |this| this.bg(rgb(SELECTED)))
-                                        .child(div().truncate().child(text.clone()))
-                                        .on_click(cx.listener(move |player, _, window, cx| {
-                                            player.links.as_ref().unwrap().update(
-                                                cx,
-                                                |input, cx| {
-                                                    input.set_text(link.clone());
-                                                    input.focus.focus(window);
-                                                    cx.notify();
-                                                },
-                                            );
-                                        }))
+                                    Some(
+                                        div()
+                                            .id(("pasted-link", index))
+                                            .px_2()
+                                            .py_2()
+                                            .rounded_md()
+                                            .text_sm()
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(0x323032)))
+                                            .child(div().truncate().child(text.clone()))
+                                            .on_click(cx.listener(move |player, _, window, cx| {
+                                                player.play_link(
+                                                    link.clone(),
+                                                    source.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
                                 },
                             )),
                     ),
@@ -239,14 +248,6 @@ impl LinkInput {
             scroll: px(0.0),
             invalid: false,
         }
-    }
-
-    fn set_text(&mut self, text: String) {
-        self.text = text;
-        self.anchor = 0;
-        self.caret = self.text.len();
-        self.marked = None;
-        self.invalid = false;
     }
 
     fn selection(&self) -> Range<usize> {

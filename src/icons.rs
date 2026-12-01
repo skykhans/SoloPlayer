@@ -75,8 +75,6 @@ icons! {
     Next => "M19 5v14 M5 5l11 7-11 7Z",
     Plus => "M5 12h14M12 5v14",
     Minus => "M5 12h14",
-    Up => "m5 15 7-7 7 7",
-    Down => "m5 9 7 7 7-7",
     Left => "m15 5-7 7 7 7",
     Right => "m9 5 7 7-7 7",
     Trash => "M4 6h16m-11 0V3h6v3M6 9l1 11h10l1-11m-8 1v7m4-7v7",

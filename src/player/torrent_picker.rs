@@ -28,14 +28,7 @@ impl FilePicker {
 }
 
 impl Player {
-    fn play_torrent_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selected) = self
-            .torrent_picker
-            .as_ref()
-            .and_then(|picker| picker.selected)
-        else {
-            return;
-        };
+    fn play_torrent_file(&mut self, selected: usize, window: &mut Window, cx: &mut Context<Self>) {
         let picker = self.torrent_picker.take().unwrap();
         let _ = picker.select.send(picker.files[selected].id);
         self.focus.focus(window);
@@ -54,7 +47,11 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         match event.keystroke.key.as_str() {
-            "enter" => self.play_torrent_file(window, cx),
+            "enter" => {
+                if let Some(selected) = self.torrent_picker.as_ref().unwrap().selected {
+                    self.play_torrent_file(selected, window, cx);
+                }
+            }
             "up" | "down" => {
                 let picker = self.torrent_picker.as_mut().unwrap();
                 let last = picker.files.len() - 1;
@@ -79,7 +76,6 @@ impl Player {
         picker: &FilePicker,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let can_play = picker.selected.is_some();
         div()
             .id("torrent-picker-overlay")
             .track_focus(&picker.focus)
@@ -136,43 +132,19 @@ impl Player {
                                 .tooltip(move |_, cx| cx.new(|_| Tooltip(name.clone())).into())
                                 .on_click(cx.listener(
                                     move |player, _, window, cx| {
-                                        let picker = player.torrent_picker.as_mut().unwrap();
-                                        picker.selected = Some(index);
-                                        picker.focus.focus(window);
-                                        cx.notify();
+                                        player.play_torrent_file(index, window, cx);
                                     },
                                 ))
                             })),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                button("cancel-torrent-file", ButtonState::Default)
-                                    .child("取消")
-                                    .on_click(cx.listener(|player, _, window, cx| {
-                                        player.cancel_torrent_picker(window, cx)
-                                    })),
-                            )
-                            .child(
-                                button(
-                                    "play-torrent-file",
-                                    if can_play {
-                                        ButtonState::Primary
-                                    } else {
-                                        ButtonState::Disabled
-                                    },
-                                )
-                                .child("播放")
-                                .when(can_play, |this| {
-                                    this.on_click(cx.listener(|player, _, window, cx| {
-                                        player.play_torrent_file(window, cx)
-                                    }))
-                                }),
-                            ),
+                        div().flex().flex_none().justify_end().child(
+                            button("cancel-torrent-file", ButtonState::Default)
+                                .child("取消")
+                                .on_click(cx.listener(|player, _, window, cx| {
+                                    player.cancel_torrent_picker(window, cx)
+                                })),
+                        ),
                     ),
             )
     }

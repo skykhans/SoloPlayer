@@ -26,6 +26,19 @@ impl Page {
     }
 }
 
+struct QueueDrag(Source);
+
+impl Render for QueueDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(220.0))
+            .rounded_md()
+            .bg(rgb(SELECTED))
+            .shadow_md()
+            .child(row_label(self.0.label(), None))
+    }
+}
+
 impl Player {
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, title) = self.page.details();
@@ -172,47 +185,41 @@ impl Player {
             })
             .children(self.queue.items.iter().enumerate().map(|(index, entry)| {
                 let current = self.queue.current == Some(index);
+                let target = entry.clone();
                 row(("queue-row", index), current)
-                    .on_click(
-                        cx.listener(move |player, event: &gpui::ClickEvent, window, cx| {
-                            if event.click_count() == 2 {
-                                player.play_item(index, true, window, cx);
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |player, _, window, cx| {
+                        player.play_item(index, true, window, cx);
+                    }))
+                    .when(self.queue.items.len() > 1, |this| {
+                        this.on_drag(QueueDrag(entry.clone()), |drag, _, _, cx| {
+                            cx.new(|_| QueueDrag(drag.0.clone()))
+                        })
+                        .drag_over::<QueueDrag>(move |style, drag, _, _| {
+                            if drag.0.same_media(&target) {
+                                style
+                            } else {
+                                style.bg(rgb(SELECTED)).border_1().border_color(rgb(ACCENT))
                             }
-                        }),
-                    )
-                    .child(panel_button(
-                        ("queue-play", index),
-                        Icon::Play,
-                        "播放此项",
-                        ButtonState::selected(current),
-                        cx,
-                        move |player, window, cx| player.play_item(index, true, window, cx),
-                    ))
+                        })
+                        .on_drop(cx.listener(
+                            move |player, drag: &QueueDrag, _, cx| {
+                                if let Some(from) = player
+                                    .queue
+                                    .items
+                                    .iter()
+                                    .position(|item| item.same_media(&drag.0))
+                                    && from != index
+                                {
+                                    player.queue.move_item(from, index);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })
                     .child(row_label(
                         entry.label(),
                         current.then(|| "当前媒体".to_owned()),
-                    ))
-                    .child(panel_button(
-                        ("queue-up", index),
-                        Icon::Up,
-                        "向上移动",
-                        index > 0,
-                        cx,
-                        move |player, _, cx| {
-                            player.queue.move_item(index, -1);
-                            cx.notify();
-                        },
-                    ))
-                    .child(panel_button(
-                        ("queue-down", index),
-                        Icon::Down,
-                        "向下移动",
-                        index + 1 < self.queue.items.len(),
-                        cx,
-                        move |player, _, cx| {
-                            player.queue.move_item(index, 1);
-                            cx.notify();
-                        },
                     ))
                     .child(panel_button(
                         ("queue-remove", index),
@@ -242,8 +249,7 @@ impl Player {
                     .iter()
                     .enumerate()
                     .map(|(index, entry)| {
-                        let resume = entry.source.clone();
-                        let restart = entry.source.clone();
+                        let source = entry.source.clone();
                         let remove = entry.source.clone();
                         row(
                             ("history-row", index),
@@ -251,31 +257,21 @@ impl Player {
                                 .as_ref()
                                 .is_some_and(|source| source.same_history_entry(&entry.source)),
                         )
+                        .cursor_pointer()
+                        .tooltip(|_, cx| {
+                            cx.new(|_| Tooltip("单击继续播放 · Shift + 单击从头播放".into()))
+                                .into()
+                        })
+                        .on_click(cx.listener(
+                            move |player, event: &gpui::ClickEvent, window, cx| {
+                                player.play_history(&source, !event.modifiers().shift, window, cx);
+                            },
+                        ))
                         .child(row_label(
                             entry.source.label(),
                             (!entry.source.is_photo()).then(|| {
                                 format!("{} / {}", clock(entry.seconds), clock(entry.duration))
                             }),
-                        ))
-                        .child(panel_button(
-                            ("history-resume", index),
-                            Icon::Play,
-                            "继续播放",
-                            true,
-                            cx,
-                            move |player, window, cx| {
-                                player.play_history(&resume, true, window, cx);
-                            },
-                        ))
-                        .child(panel_button(
-                            ("history-restart", index),
-                            Icon::Replay,
-                            "从头播放",
-                            true,
-                            cx,
-                            move |player, window, cx| {
-                                player.play_history(&restart, false, window, cx);
-                            },
                         ))
                         .child(panel_button(
                             ("history-remove", index),

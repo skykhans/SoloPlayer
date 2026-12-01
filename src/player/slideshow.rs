@@ -7,6 +7,7 @@ use super::*;
 const INTERVALS: [u64; 4] = [3, 5, 10, 15];
 
 pub(super) struct Slide {
+    pub(super) loading_notice_at: Option<Instant>,
     remaining: Duration,
     deadline: Option<Instant>,
     rotation: i64,
@@ -66,6 +67,7 @@ impl Player {
         self.path = Some(path.clone());
         self.playback.paused = paused;
         self.slide = Some(Slide {
+            loading_notice_at: Some(Instant::now() + Duration::from_secs(3)),
             remaining: Duration::from_secs(self.slide_seconds),
             deadline: None,
             rotation: 0,
@@ -80,17 +82,18 @@ impl Player {
                 if player.media_generation != generation {
                     return;
                 }
+                let slide = player.slide.as_mut().expect("loading photo");
+                slide.loading_notice_at = None;
                 match result {
                     Ok(frame) => {
+                        if !player.playback.paused {
+                            slide.deadline = Some(Instant::now() + slide.remaining);
+                        }
                         player.metadata.resolution =
                             Some(format!("{} × {}", frame.width, frame.height));
                         player.replace_frame(Some(render_image(frame)), window);
                         player.playback.ready = true;
                         player.playback.video = true;
-                        if !player.playback.paused {
-                            let slide = player.slide.as_mut().expect("loading photo");
-                            slide.deadline = Some(Instant::now() + slide.remaining);
-                        }
                     }
                     Err(error) => player.error = Some(format!("无法读取照片 · {error}")),
                 }
@@ -102,10 +105,15 @@ impl Player {
 
     pub(super) fn advance_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let slide = self.slide.as_mut().expect("current photo");
+        let now = Instant::now();
         if slide
-            .deadline
-            .is_some_and(|deadline| deadline <= Instant::now())
+            .loading_notice_at
+            .is_some_and(|deadline| now > deadline)
         {
+            slide.loading_notice_at = None;
+            cx.notify();
+        }
+        if slide.deadline.is_some_and(|deadline| now >= deadline) {
             slide.deadline = None;
             if let Some(index) = self.queue.next(1, true) {
                 if self.queue.current == Some(index) {
