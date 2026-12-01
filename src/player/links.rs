@@ -10,6 +10,7 @@ use super::*;
 
 impl Player {
     pub(super) fn open_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.speed_open = false;
         if self.links.is_none() {
             let input = cx.new(|cx| LinkInput::new(cx.focus_handle()));
             cx.observe(&input, |_, _, cx| cx.notify()).detach();

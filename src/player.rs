@@ -9,8 +9,8 @@ use std::{
 use gpui::{
     Action, Bounds, Context, DevicePixels, DispatchPhase, ElementId, ExternalPaths, FocusHandle,
     FontWeight, FutureExt, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, RenderImage, SharedString, Window, actions,
-    canvas, div, fill, http_client::Url, img, point, prelude::*, px, rgb, size,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, SharedString, Window,
+    actions, canvas, deferred, div, fill, http_client::Url, img, point, prelude::*, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use tokio::sync::Notify;
@@ -97,6 +97,7 @@ const TOOLBAR_HEIGHT: f32 = 50.0;
 enum Slider {
     Progress,
     Volume,
+    Speed,
 }
 
 enum SubtitleStatus {
@@ -132,7 +133,7 @@ pub struct Player {
     error: Option<String>,
     volume: f64,
     muted: bool,
-    speed: usize,
+    speed_open: bool,
     seek_preview: Option<f64>,
     drag: Option<Slider>,
     drag_seek: Option<(Instant, f64)>,
@@ -193,11 +194,11 @@ impl Player {
         let focus = cx.focus_handle();
         focus.focus(window);
         let library_error = library.as_ref().err().cloned();
-        let library = library.unwrap_or_default();
-        let speed = SPEEDS
-            .iter()
-            .position(|&speed| speed == library.speed)
-            .unwrap_or(2);
+        let mut library = library.unwrap_or_default();
+        let saved_library = library.clone();
+        if !SPEEDS.contains(&library.speed) {
+            library.speed = 1.0;
+        }
         let mut player = Self {
             focus,
             error: engine.as_ref().err().cloned(),
@@ -216,7 +217,7 @@ impl Player {
             frame: None,
             volume: library.volume.clamp(0.0, 100.0),
             muted: library.muted,
-            speed,
+            speed_open: false,
             seek_preview: None,
             drag: None,
             drag_seek: None,
@@ -240,7 +241,7 @@ impl Player {
             toolbar_visible: false,
             links: None,
             page: Page::Queue,
-            saved_library: library.clone(),
+            saved_library,
             library,
             library_path,
             library_error,
@@ -338,7 +339,6 @@ impl Player {
         self.record_position();
         self.library.volume = self.volume;
         self.library.muted = self.muted;
-        self.library.speed = SPEEDS[self.speed];
         self.library.play_order = self.queue.order;
         self.last_save = Instant::now();
         if self.library != self.saved_library
@@ -524,6 +524,7 @@ impl Player {
         self.replace_frame(None, window);
         self.playback = Playback::default();
         self.reset_timeline(window);
+        self.speed_open = false;
         self.subtitles.clear();
         self.audio_tracks.clear();
         self.chapters.clear();
@@ -1052,11 +1053,18 @@ impl Player {
         }
     }
 
-    fn cycle_speed(&mut self, cx: &mut Context<Self>) {
-        let speed = (self.speed + 1) % SPEEDS.len();
-        if self.control(cx, |media| media.set_speed(SPEEDS[speed])) {
-            self.speed = speed;
+    fn change_speed(&mut self, speed: usize, cx: &mut Context<Self>) {
+        let speed = SPEEDS[speed];
+        if self.library.speed != speed && self.control(cx, |media| media.set_speed(speed)) {
+            self.library.speed = speed;
         }
+    }
+
+    fn speed_index(&self) -> usize {
+        SPEEDS
+            .iter()
+            .position(|&speed| speed == self.library.speed)
+            .expect("playback speed preset")
     }
 
     fn subtitle_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1232,6 +1240,10 @@ impl Player {
                 }
             }
             Slider::Volume => self.change_volume(value * 100.0, cx),
+            Slider::Speed => {
+                let index = (value * (SPEEDS.len() - 1) as f64).round() as usize;
+                self.change_speed(index, cx);
+            }
         }
     }
 
@@ -1259,13 +1271,15 @@ impl Player {
 
     fn slider(&self, slider: Slider, cx: &mut Context<Self>) -> gpui::Div {
         let duration = self.playback.duration;
-        let enabled = slider == Slider::Volume || self.playback.seekable && duration > 0.0;
+        let vertical = slider == Slider::Speed;
+        let enabled = slider != Slider::Progress || self.playback.seekable && duration > 0.0;
         let value = match slider {
             Slider::Progress if enabled => {
                 self.seek_preview.unwrap_or(self.playback.position) / duration
             }
             Slider::Progress => 0.0,
             Slider::Volume => self.displayed_volume() / 100.0,
+            Slider::Speed => self.speed_index() as f64 / (SPEEDS.len() - 1) as f64,
         };
         let interactive = enabled && (slider != Slider::Volume || !self.muted);
         let bounds = Rc::new(Cell::new(Bounds::default()));
@@ -1274,7 +1288,7 @@ impl Player {
         let release_bounds = bounds.clone();
         let moved = cx.listener(move |player, event: &MouseMoveEvent, _, cx| {
             let bounds = motion_bounds.get();
-            let value = fraction(bounds, event.position.x);
+            let value = fraction(bounds, event.position, vertical);
             if player.drag == Some(slider) {
                 if event.dragging() {
                     player.slide(slider, value, cx);
@@ -1291,7 +1305,7 @@ impl Player {
         let released = cx.listener(move |player, event: &MouseUpEvent, _, cx| {
             if event.button == MouseButton::Left && player.drag == Some(slider) {
                 let bounds = release_bounds.get();
-                let value = fraction(bounds, event.position.x);
+                let value = fraction(bounds, event.position, vertical);
                 player.slide(slider, value, cx);
                 player.finish_slide(cx);
                 if slider == Slider::Progress {
@@ -1312,39 +1326,47 @@ impl Player {
         });
         div()
             .relative()
-            .h(px(24.0))
+            .h(px(if vertical { 100.0 } else { 24.0 }))
             .child(
                 canvas(
                     move |bounds, _, _| measured.set(bounds),
                     move |bounds, _, window, _| {
                         let center = bounds.center();
-                        let width = bounds.size.width * value.clamp(0.0, 1.0) as f32;
-                        let mut rail = fill(
-                            Bounds::new(
-                                point(bounds.left(), center.y - px(2.0)),
-                                size(bounds.size.width, px(4.0)),
-                            ),
-                            rgb(0x343335),
-                        );
+                        let length = if vertical {
+                            bounds.size.height
+                        } else {
+                            bounds.size.width
+                        };
+                        let filled = length * value.clamp(0.0, 1.0) as f32;
+                        let rail_bounds = |length| {
+                            if vertical {
+                                Bounds::new(
+                                    point(center.x - px(2.0), bounds.bottom() - length),
+                                    size(px(4.0), length),
+                                )
+                            } else {
+                                Bounds::new(
+                                    point(bounds.left(), center.y - px(2.0)),
+                                    size(length, px(4.0)),
+                                )
+                            }
+                        };
+                        let mut rail = fill(rail_bounds(length), rgb(0x343335));
                         rail.corner_radii = px(2.0).into();
                         window.paint_quad(rail);
                         if enabled {
-                            if width > px(0.0) {
-                                let mut fill = fill(
-                                    Bounds::new(
-                                        point(bounds.left(), center.y - px(2.0)),
-                                        size(width, px(4.0)),
-                                    ),
-                                    rgb(ACCENT),
-                                );
+                            if filled > px(0.0) {
+                                let mut fill = fill(rail_bounds(filled), rgb(ACCENT));
                                 fill.corner_radii = px(2.0).into();
                                 window.paint_quad(fill);
                             }
+                            let thumb_center = if vertical {
+                                point(center.x, bounds.bottom() - filled)
+                            } else {
+                                point(bounds.left() + filled, center.y)
+                            };
                             let mut thumb = fill(
-                                Bounds::centered_at(
-                                    point(bounds.left() + width, center.y),
-                                    size(px(10.0), px(10.0)),
-                                ),
+                                Bounds::centered_at(thumb_center, size(px(10.0), px(10.0))),
                                 rgb(ACCENT),
                             );
                             thumb.corner_radii = px(5.0).into();
@@ -1381,7 +1403,7 @@ impl Player {
                     MouseButton::Left,
                     cx.listener(move |player, event: &MouseDownEvent, _, cx| {
                         let bounds = bounds.get();
-                        let value = fraction(bounds, event.position.x);
+                        let value = fraction(bounds, event.position, vertical);
                         player.drag = Some(slider);
                         if slider == Slider::Progress {
                             player.drag_seek = None;
@@ -1392,6 +1414,96 @@ impl Player {
                         player.slide(slider, value, cx);
                     }),
                 )
+            })
+    }
+
+    fn speed_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let speed = self.library.speed;
+        let control = div()
+            .id("speed-control")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .on_scroll_wheel(
+                cx.listener(|player, event: &gpui::ScrollWheelEvent, _, cx| {
+                    let dy = event.delta.pixel_delta(px(1.0)).y;
+                    let index = player.speed_index();
+                    if dy > px(0.0) {
+                        player.change_speed((index + 1).min(SPEEDS.len() - 1), cx);
+                    } else if dy < px(0.0) {
+                        player.change_speed(index.saturating_sub(1), cx);
+                    } else {
+                        return;
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .when(self.speed_open, |this| {
+                this.occlude()
+                    .on_mouse_down_out(cx.listener(|player, _, _, cx| {
+                        player.speed_open = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(SURFACE))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("2×")
+                            .child(self.slider(Slider::Speed, cx).w(px(28.0)))
+                            .child("0.5×"),
+                    )
+            })
+            .child(
+                div()
+                    .id("speed")
+                    .w_full()
+                    .h(px(36.0))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if self.speed_open || speed != 1.0 {
+                        ACCENT
+                    } else {
+                        TEXT
+                    }))
+                    .child(format!("{speed}×"))
+                    .when(!self.speed_open, |this| {
+                        this.tooltip(|_, cx| {
+                            cx.new(|_| Tooltip("播放倍速 · 滚轮调节".into())).into()
+                        })
+                    })
+                    .on_click(cx.listener(|player, _, _, cx| {
+                        player.speed_open = !player.speed_open;
+                        cx.notify();
+                    })),
+            );
+        div()
+            .relative()
+            .w(px(50.0))
+            .h(px(36.0))
+            .flex_none()
+            .child(if self.speed_open {
+                deferred(control).into_any_element()
+            } else {
+                control.into_any_element()
             })
     }
 
@@ -1443,9 +1555,7 @@ impl Player {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let position = self.seek_preview.unwrap_or(self.playback.position);
-        let speed = SPEEDS[self.speed];
-        let speed_label = format!("{speed}×");
-        let speed_hint: SharedString = format!("切换播放倍速 · 当前 {speed_label}").into();
+        let slider_width = px(if compact { 64.0 } else { 80.0 });
         let (play_icon, play_label) = if self.playback.ended {
             (Icon::Replay, "重播 · 空格")
         } else if self.playback.ready && !self.playback.paused {
@@ -1562,11 +1672,7 @@ impl Player {
                             Mute,
                             ButtonState::selected(self.muted),
                         ))
-                        .child(self.slider(Slider::Volume, cx).w(px(if compact {
-                            64.0
-                        } else {
-                            80.0
-                        })))
+                        .child(self.slider(Slider::Volume, cx).w(slider_width))
                         .child(
                             div()
                                 .w(px(38.0))
@@ -1576,14 +1682,7 @@ impl Player {
                                 .child(format!("{}%", self.displayed_volume() as u32)),
                         ),
                 )
-                .child(
-                    button("speed", ButtonState::selected(speed != 1.0))
-                        .w(px(50.0))
-                        .px_0()
-                        .child(speed_label)
-                        .tooltip(move |_, cx| cx.new(|_| Tooltip(speed_hint.clone())).into())
-                        .on_click(cx.listener(|player, _, _, cx| player.cycle_speed(cx))),
-                )
+                .child(self.speed_control(cx))
             })
             .child(action_button(
                 "fullscreen",
@@ -1952,7 +2051,10 @@ impl Render for Player {
             .on_action(cx.listener(|player, _: &Mute, _, cx| player.mute(cx)))
             .on_action(|_: &Fullscreen, window, _| window.toggle_fullscreen())
             .on_action(cx.listener(|player, _: &LeaveFullscreen, window, cx| {
-                if player.jump_input.take().is_some() {
+                if player.speed_open {
+                    player.speed_open = false;
+                    cx.notify();
+                } else if player.jump_input.take().is_some() {
                     player.notice = None;
                     cx.notify();
                 } else if window.is_fullscreen() {
@@ -2293,8 +2395,13 @@ fn hover_at(bounds: Bounds<Pixels>, fraction: f64, duration: f64) -> (f64, Pixel
     )
 }
 
-fn fraction(bounds: Bounds<Pixels>, x: Pixels) -> f64 {
-    f64::from((f32::from(x - bounds.origin.x) / f32::from(bounds.size.width)).clamp(0.0, 1.0))
+fn fraction(bounds: Bounds<Pixels>, position: Point<Pixels>, vertical: bool) -> f64 {
+    let (offset, length) = if vertical {
+        (bounds.bottom() - position.y, bounds.size.height)
+    } else {
+        (position.x - bounds.left(), bounds.size.width)
+    };
+    f64::from((f32::from(offset) / f32::from(length)).clamp(0.0, 1.0))
 }
 
 fn clock(seconds: f64) -> String {
