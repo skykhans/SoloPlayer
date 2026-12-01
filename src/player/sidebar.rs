@@ -1,7 +1,6 @@
 use gpui::{App, InteractiveElement, StatefulInteractiveElement, Window};
 
 use super::*;
-use crate::library::PlayOrder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -158,9 +157,7 @@ impl Player {
                 ButtonState::selected(self.queue.order != PlayOrder::InOrder),
                 cx,
                 |player, _, cx| {
-                    player.queue.order = player.queue.order.cycle();
-                    player.save_library();
-                    cx.notify();
+                    player.set_play_order(player.queue.order.cycle(), cx);
                 },
             ),
             panel_button(

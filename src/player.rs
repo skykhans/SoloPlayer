@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use crate::{
     ed2k,
     icons::Icon,
-    library::{AspectRatio, Library, Queue, Source, is_photo, media_files},
+    library::{AspectRatio, Library, PlayOrder, Queue, Source, is_photo, media_files},
     media::{Chapter, Media, Metadata, Mpv, Playback, Track, VideoFrame},
     preview::{PreviewDecoder, PreviewTime},
     torrent,
@@ -151,6 +151,8 @@ pub struct Player {
     smart: smart_subtitles::SmartSubtitles,
     queue: Queue,
     sidebar_open: bool,
+    #[cfg(target_os = "macos")]
+    pointer_inside: bool,
     toolbar_visible: bool,
     links: Option<gpui::Entity<links::LinkInput>>,
     page: Page,
@@ -238,6 +240,8 @@ impl Player {
                 ..Queue::default()
             },
             sidebar_open: false,
+            #[cfg(target_os = "macos")]
+            pointer_inside: false,
             toolbar_visible: false,
             links: None,
             page: Page::Queue,
@@ -352,6 +356,12 @@ impl Player {
                 Err(error) => self.library_error = Some(format!("无法保存播放记录 · {error}")),
             }
         }
+    }
+
+    fn set_play_order(&mut self, order: PlayOrder, cx: &mut Context<Self>) {
+        self.queue.order = order;
+        self.save_library();
+        cx.notify();
     }
 
     pub(crate) fn add_paths(
@@ -1578,6 +1588,11 @@ impl Player {
         let play_enabled = self.playback.ready
             || self.error.is_some() && photo
             || !self.has_source() && !self.queue.items.is_empty();
+        let (repeat_icon, repeat_label, repeat_active, next_order) = match self.queue.order {
+            PlayOrder::RepeatAll => (Icon::Repeat, "列表循环", true, PlayOrder::RepeatOne),
+            PlayOrder::RepeatOne => (Icon::RepeatOne, "单项循环", true, PlayOrder::InOrder),
+            _ => (Icon::Repeat, "关闭循环", false, PlayOrder::RepeatAll),
+        };
         let sources = div()
             .flex()
             .items_center()
@@ -1590,7 +1605,19 @@ impl Player {
                 OpenLink,
                 true,
             ))
-            .when(photo, |this| this.child(self.rotation_buttons()));
+            .child(
+                icon_button(
+                    "repeat",
+                    repeat_icon,
+                    repeat_label,
+                    ButtonState::selected(repeat_active),
+                )
+                .on_click(cx.listener(move |player, _, _, cx| {
+                    player.set_play_order(next_order, cx);
+                })),
+            )
+            .when(photo, |this| this.child(self.rotation_buttons()))
+            .when(!photo, |this| this.child(self.speed_control(cx)));
         let playback = div()
             .flex()
             .items_center()
@@ -1693,7 +1720,6 @@ impl Player {
                                 .child(format!("{}%", self.displayed_volume() as u32)),
                         ),
                 )
-                .child(self.speed_control(cx))
             })
             .child(action_button(
                 "fullscreen",
@@ -1771,7 +1797,12 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
         let export_available = self.can_export_video();
-        let toolbar_visible = self.toolbar_visible && window.is_window_hovered();
+        let window_hovered = window.is_window_hovered();
+        let toolbar_visible = self.toolbar_visible && window_hovered;
+        #[cfg(not(target_os = "macos"))]
+        let sidebar_toggle_visible = window_hovered;
+        #[cfg(target_os = "macos")]
+        let sidebar_toggle_visible = self.pointer_inside;
         let label = self.name.clone().unwrap_or_default();
         let audio = self.playback.ready && (!self.playback.video || self.album_art);
         let title = self
@@ -1955,6 +1986,33 @@ impl Render for Player {
                         )
                         .child(self.top_toolbar(export_available)),
                 )
+            })
+            .when(sidebar_toggle_visible, |this| {
+                let (icon, label) = if self.sidebar_open {
+                    (Icon::Right, "收起侧边栏 · P")
+                } else {
+                    (Icon::Left, "展开侧边栏 · P")
+                };
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            action_button("side-panel", icon, label, ShowSidebar, true)
+                                .w(px(24.0))
+                                .h(px(56.0))
+                                .px_0()
+                                .rounded_none()
+                                .rounded_l_md()
+                                .bg(rgb(SURFACE))
+                                .occlude(),
+                        ),
+                )
             });
         let player = div()
             .id("player")
@@ -2129,6 +2187,8 @@ impl Render for Player {
             )
             .child(self.controls(fullscreen, window.viewport_size().width < px(850.0), cx));
         let root = div().relative().size_full().child(player);
+        #[cfg(target_os = "macos")]
+        let root = root.child(self.pointer_tracking(cx));
         if let Some(input) = &self.links {
             root.child(self.link_panel(input, cx))
         } else {
@@ -2140,6 +2200,40 @@ impl Render for Player {
 }
 
 impl Player {
+    #[cfg(target_os = "macos")]
+    fn pointer_tracking(&self, cx: &Context<Self>) -> impl IntoElement {
+        // GPUI reports window activation as hover on macOS.
+        let moved = cx.listener(|player, event: &MouseMoveEvent, window, cx| {
+            let inside = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size())
+                .contains(&event.position);
+            if player.pointer_inside != inside {
+                player.pointer_inside = inside;
+                cx.notify();
+            }
+        });
+        let exited = cx.listener(|player, _: &MouseExitEvent, _, cx| {
+            if std::mem::take(&mut player.pointer_inside) {
+                cx.notify();
+            }
+        });
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        moved(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        exited(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+    }
+
     fn top_toolbar(&self, export_available: bool) -> gpui::Div {
         div()
             .flex()
@@ -2228,17 +2322,6 @@ impl Player {
                 "跳转到时间 · J",
                 Jump,
                 self.playback.duration > 0.0,
-            ))
-            .child(action_button(
-                "side-panel",
-                Icon::Sidebar,
-                if self.sidebar_open {
-                    "收起侧边栏 · P"
-                } else {
-                    "展开侧边栏 · P"
-                },
-                ShowSidebar,
-                ButtonState::selected(self.sidebar_open),
             ))
     }
 }

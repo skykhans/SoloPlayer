@@ -72,6 +72,8 @@ impl Player {
             deadline: None,
             rotation: 0,
         });
+        // The old texture has been released. Redraw before waiting for decoding.
+        cx.notify();
         let generation = self.media_generation;
         cx.spawn_in(window, async move |view, cx| {
             let result = cx

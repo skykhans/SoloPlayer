@@ -68,7 +68,6 @@ icons! {
     Translate => "M3 5h12M9 3v2m4 0c-1 5-4 8-9 10m2-7c1 3 3 5 6 6m1 6 4-9 4 9m-6.5-3h5",
     CaptionFile => "M5 3h9l5 5v13H5ZM14 3v5h5M8 13h8m-8 4h8",
     Waveform => "M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4",
-    Sidebar => "M3 6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M14 5v14m3-9h1m-1 4h1",
     List => "M3 6h1m-1 6h1m-1 6h1M8 6h13M8 12h13M8 18h13",
     History => "M3 5v6h6 M3.5 11a8.5 8.5 0 1 1 2 7M12 7v5l3 2",
     Previous => "M5 5v14 M19 5 8 12l11 7Z",
