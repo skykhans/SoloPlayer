@@ -1,0 +1,484 @@
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
+
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    File(PathBuf),
+    Remote(Url),
+    Torrent(crate::torrent::Input, Option<crate::torrent::File>),
+    Ed2k(crate::ed2k::Link),
+}
+
+impl Source {
+    pub fn from_path(path: PathBuf) -> Self {
+        if is_torrent(&path) {
+            Self::Torrent(crate::torrent::Input::File(path), None)
+        } else {
+            Self::File(path)
+        }
+    }
+
+    pub fn from_link(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.starts_with("ed2k:") {
+            return crate::ed2k::Link::parse(text).map(Self::Ed2k);
+        }
+        let url = Url::parse(text).ok()?;
+        match url.scheme() {
+            "magnet" => Some(Self::Torrent(crate::torrent::Input::Url(url), None)),
+            "http" | "https" if url.has_host() && is_torrent(Path::new(url.path())) => {
+                Some(Self::Torrent(crate::torrent::Input::Url(url), None))
+            }
+            "http" | "https" if url.has_host() => Some(Self::Remote(url)),
+            _ => None,
+        }
+    }
+
+    pub fn is_photo(&self) -> bool {
+        matches!(self, Self::File(path) if is_photo(path))
+    }
+
+    pub fn same_media(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Torrent(_, Some(left)), Self::Torrent(_, Some(right))) => {
+                left.info_hash == right.info_hash && left.id == right.id
+            }
+            (Self::Ed2k(left), Self::Ed2k(right)) => left.hash == right.hash,
+            _ => self == other,
+        }
+    }
+
+    pub fn same_history_entry(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(left), Self::File(right)) if self.is_photo() && other.is_photo() => {
+                left.parent() == right.parent()
+            }
+            _ => self.same_media(other),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::File(path) => file_name(path),
+            Self::Remote(url) => url_label(url),
+            Self::Ed2k(link) => link.name.clone(),
+            Self::Torrent(input, file) => file.as_ref().map_or_else(
+                || match input {
+                    crate::torrent::Input::File(path) => file_name(path),
+                    crate::torrent::Input::Url(url) if url.scheme() == "magnet" => url
+                        .query_pairs()
+                        .find_map(|(key, value)| (key == "dn").then(|| value.into_owned()))
+                        .unwrap_or_else(|| "磁力链接".into()),
+                    crate::torrent::Input::Url(url) => url_label(url),
+                },
+                |file| file.name.clone(),
+            ),
+        }
+    }
+}
+
+fn url_label(url: &Url) -> String {
+    url.path_segments()
+        .and_then(|segments| segments.filter(|part| !part.is_empty()).next_back())
+        .unwrap_or_else(|| url.host_str().unwrap_or_default())
+        .to_owned()
+}
+
+fn is_torrent(path: &Path) -> bool {
+    path.extension()
+        .and_then(|suffix| suffix.to_str())
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("torrent"))
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn is_photo(path: &Path) -> bool {
+    path.extension()
+        .and_then(|suffix| suffix.to_str())
+        .is_some_and(|suffix| {
+            matches!(
+                suffix.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff"
+            )
+        })
+}
+
+pub fn is_audio_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|suffix| suffix.to_str())
+        .is_some_and(|suffix| {
+            matches!(
+                suffix.to_ascii_lowercase().as_str(),
+                "mp4"
+                    | "m4v"
+                    | "mkv"
+                    | "mov"
+                    | "webm"
+                    | "avi"
+                    | "mpeg"
+                    | "mpg"
+                    | "ts"
+                    | "m2ts"
+                    | "wmv"
+                    | "flv"
+                    | "ogv"
+                    | "y4m"
+                    | "mp3"
+                    | "aac"
+                    | "m4a"
+                    | "flac"
+                    | "wav"
+                    | "ogg"
+                    | "opus"
+                    | "aiff"
+                    | "alac"
+                    | "wma"
+                    | "ape"
+                    | "ac3"
+                    | "dts"
+            )
+        })
+}
+
+pub fn media_files(folder: &Path, photos_only: bool) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        let supported =
+            is_photo(&path) || !photos_only && (is_audio_video(&path) || is_torrent(&path));
+        if supported && path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayOrder {
+    #[default]
+    InOrder,
+    Single,
+    RepeatOne,
+    RepeatAll,
+    Shuffle,
+}
+
+impl PlayOrder {
+    pub fn wraps(self) -> bool {
+        matches!(self, Self::RepeatAll | Self::Shuffle)
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::InOrder => Self::Single,
+            Self::Single => Self::RepeatOne,
+            Self::RepeatOne => Self::RepeatAll,
+            Self::RepeatAll => Self::Shuffle,
+            Self::Shuffle => Self::InOrder,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Queue {
+    pub items: Vec<Source>,
+    pub current: Option<usize>,
+    pub order: PlayOrder,
+}
+
+impl Queue {
+    pub fn add(&mut self, source: Source) -> usize {
+        if let Some(index) = self.items.iter().position(|item| {
+            item.same_media(&source)
+                || matches!((&source, item), (Source::Torrent(input, None), Source::Torrent(other, _)) if input == other)
+        }) {
+            return index;
+        }
+        self.items.push(source);
+        self.items.len() - 1
+    }
+
+    pub fn next(&self, direction: isize, automatic: bool) -> Option<usize> {
+        let count = self.items.len();
+        let Some(current) = self.current else {
+            return (count > 0 && !automatic).then_some(0);
+        };
+        match self.order {
+            PlayOrder::Single if automatic => None,
+            PlayOrder::RepeatOne if automatic => Some(current),
+            PlayOrder::Shuffle if direction > 0 && count > 1 => {
+                let index = rand::rng().random_range(0..count - 1);
+                Some(index + usize::from(index >= current))
+            }
+            PlayOrder::RepeatAll | PlayOrder::Shuffle => {
+                Some((current as isize + direction).rem_euclid(count as isize) as usize)
+            }
+            _ => current
+                .checked_add_signed(direction)
+                .filter(|&next| next < count),
+        }
+    }
+
+    pub fn move_item(&mut self, from: usize, direction: isize) {
+        if let Some(to) = from
+            .checked_add_signed(direction)
+            .filter(|&to| to < self.items.len())
+        {
+            self.items.swap(from, to);
+            self.current = self.current.map(|current| {
+                if current == from {
+                    to
+                } else if current == to {
+                    from
+                } else {
+                    current
+                }
+            });
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        self.items.remove(index);
+        self.current = self.current.and_then(|current| match current.cmp(&index) {
+            std::cmp::Ordering::Less => Some(current),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(current - 1),
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct HistoryEntry {
+    #[serde(alias = "path", deserialize_with = "history_source")]
+    pub source: Source,
+    pub seconds: f64,
+    pub duration: f64,
+}
+
+fn history_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Source, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredSource {
+        Current(Source),
+        Legacy(PathBuf),
+    }
+
+    Ok(match StoredSource::deserialize(deserializer)? {
+        StoredSource::Current(source) => source,
+        StoredSource::Legacy(path) => Source::File(path),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectRatio {
+    #[default]
+    Original,
+    Wide,
+    Standard,
+    Square,
+    Ultrawide,
+}
+
+impl AspectRatio {
+    pub fn dimensions(self) -> Option<(i32, i32)> {
+        match self {
+            Self::Original => None,
+            Self::Wide => Some((16, 9)),
+            Self::Standard => Some((4, 3)),
+            Self::Square => Some((1, 1)),
+            Self::Ultrawide => Some((21, 9)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Library {
+    pub history: Vec<HistoryEntry>,
+    pub play_order: PlayOrder,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub window_size: Option<(f32, f32)>,
+    pub subtitle_language: String,
+    pub aspect_ratio: AspectRatio,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            history: Vec::new(),
+            play_order: PlayOrder::default(),
+            volume: 80.0,
+            muted: false,
+            speed: 1.0,
+            window_size: None,
+            subtitle_language: String::new(),
+            aspect_ratio: AspectRatio::default(),
+        }
+    }
+}
+
+impl Library {
+    pub fn data_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        let directory = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(target_os = "macos")]
+        let directory = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Application Support"));
+        directory.map(|directory| directory.join("Solo Player").join("library.json"))
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match File::open(path) {
+            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let directory = path.parent().expect("library directory");
+        fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(file.as_file_mut(), self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    pub fn resume_position(&self, source: &Source) -> f64 {
+        self.history
+            .iter()
+            .find(|entry| entry.source.same_media(source) && entry.seconds < entry.duration)
+            .map_or(0.0, |entry| entry.seconds)
+    }
+
+    pub fn album_photo(&self, folder: &Path) -> Option<&Path> {
+        self.history.iter().find_map(|entry| match &entry.source {
+            Source::File(path) if entry.source.is_photo() && path.parent() == Some(folder) => {
+                Some(path.as_path())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn remove_history(&mut self, source: &Source) {
+        self.history
+            .retain(|entry| !entry.source.same_history_entry(source));
+    }
+
+    pub fn record(&mut self, source: &Source, seconds: f64, duration: f64) {
+        self.remove_history(source);
+        self.history.insert(
+            0,
+            HistoryEntry {
+                source: source.clone(),
+                seconds,
+                duration,
+            },
+        );
+        self.history.truncate(200);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_modes_distinguish_end_of_media_from_manual_navigation() {
+        let mut queue = Queue {
+            items: ["first.mp3", "second.mp4", "third.flac"]
+                .map(|name| Source::File(name.into()))
+                .into(),
+            current: Some(1),
+            ..Queue::default()
+        };
+        for (order, automatic) in [
+            (PlayOrder::InOrder, Some(2)),
+            (PlayOrder::Single, None),
+            (PlayOrder::RepeatOne, Some(1)),
+            (PlayOrder::RepeatAll, Some(2)),
+        ] {
+            queue.order = order;
+            assert_eq!(queue.next(1, true), automatic);
+            assert_eq!(queue.next(1, false), Some(2));
+            assert_eq!(queue.next(-1, false), Some(0));
+        }
+
+        queue.current = Some(2);
+        queue.order = PlayOrder::InOrder;
+        assert_eq!(queue.next(1, true), None);
+        queue.order = PlayOrder::RepeatAll;
+        assert_eq!(queue.next(1, true), Some(0));
+        queue.order = PlayOrder::Shuffle;
+        assert!(matches!(queue.next(1, true), Some(0 | 1)));
+    }
+
+    #[test]
+    fn existing_history_and_playback_mode_survive_persistence() {
+        let mut library: Library = serde_json::from_str(
+            r#"{"history":[{"path":"episode.mkv","seconds":32.0,"duration":80.0}]}"#,
+        )
+        .unwrap();
+        let episode = Source::File("episode.mkv".into());
+        assert_eq!(library.resume_position(&episode), 32.0);
+        assert_eq!(library.play_order, PlayOrder::InOrder);
+        library.play_order = PlayOrder::Single;
+
+        let entry = Source::from_link("https://example.com/audio.flac").unwrap();
+        library.record(&entry, 52.0, 120.0);
+        library.record(&episode, 0.0, 80.0);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.json");
+        library.save(&path).unwrap();
+        let restored = Library::load(&path).unwrap();
+        assert_eq!(restored, library);
+        assert_eq!(restored.resume_position(&episode), 0.0);
+        assert_eq!(restored.resume_position(&entry), 52.0);
+    }
+
+    #[test]
+    fn resume_uses_torrent_identity_and_latest_photo_in_each_folder() {
+        let mut library = Library::default();
+        let torrent = crate::torrent::File {
+            info_hash: "info-hash".into(),
+            id: 3,
+            name: "video.mp4".into(),
+        };
+        let magnet = Source::Torrent(
+            crate::torrent::Input::Url(Url::parse("magnet:?xt=urn:btih:info-hash").unwrap()),
+            Some(torrent.clone()),
+        );
+        let seed = Source::Torrent(
+            crate::torrent::Input::File("source.torrent".into()),
+            Some(torrent),
+        );
+        library.record(&magnet, 18.0, 60.0);
+        assert_eq!(library.resume_position(&seed), 18.0);
+
+        library.record(&Source::File("album/a.png".into()), 0.0, 0.0);
+        library.record(&Source::File("album/b.png".into()), 0.0, 0.0);
+        assert_eq!(library.history.len(), 2);
+        assert_eq!(
+            library.album_photo(Path::new("album")),
+            Some(Path::new("album/b.png"))
+        );
+    }
+}

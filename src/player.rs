@@ -1,0 +1,2179 @@
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    Action, Bounds, Context, DevicePixels, DispatchPhase, ElementId, ExternalPaths, FocusHandle,
+    FontWeight, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, PathPromptOptions, Pixels, RenderImage, SharedString, Window, actions, canvas, div,
+    fill, http_client::Url, img, point, prelude::*, px, rgb, size,
+};
+use image::{Frame, RgbaImage};
+
+use crate::{
+    ed2k,
+    icons::Icon,
+    library::{AspectRatio, Library, Queue, Source, is_photo, media_files},
+    media::{Chapter, Media, Metadata, Mpv, Playback, Track, VideoFrame},
+    preview::{PreviewDecoder, PreviewTime},
+    torrent,
+};
+
+mod export;
+mod mini;
+mod online_subtitles;
+mod sidebar;
+mod slideshow;
+mod smart_subtitles;
+mod tools;
+mod video_export;
+use export::ExportState;
+use sidebar::Page;
+use slideshow::Slide;
+use video_export::VideoExportWindow;
+
+actions!(
+    solo,
+    [
+        Open,
+        OpenLink,
+        OpenAlbum,
+        Toggle,
+        Back,
+        Forward,
+        VolumeUp,
+        VolumeDown,
+        Mute,
+        Fullscreen,
+        LeaveFullscreen,
+        RotateLeft,
+        RotateRight,
+        ResetRotation,
+        ShowSubtitles,
+        ShowSidebar,
+        Previous,
+        Next,
+        Stop,
+        Jump,
+        Snapshot,
+        ExtractAudio,
+        ExportVideo,
+        PictureInPicture,
+        ActualSize,
+        NextChapter,
+        PreviousChapter
+    ]
+);
+
+const TEXT: u32 = 0xf3f1ef;
+const MUTED: u32 = 0xa5a3a1;
+const ACCENT: u32 = 0xffbc71;
+const SURFACE: u32 = 0x181819;
+const STAGE: u32 = 0x09090a;
+const BORDER: u32 = 0x2c2b2b;
+const SELECTED: u32 = 0x35291f;
+const OPEN_HINT: &str = if cfg!(target_os = "macos") {
+    "打开文件 · ⌘O"
+} else {
+    "打开文件 · Ctrl+O"
+};
+const LINK_HINT: &str = if cfg!(target_os = "macos") {
+    "播放剪贴板中的媒体、磁力或 eD2k 链接 · ⌘⇧O"
+} else {
+    "播放剪贴板中的媒体、磁力或 eD2k 链接 · Ctrl+Shift+O"
+};
+const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const PREVIEW_WIDTH: f32 = 192.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slider {
+    Progress,
+    Volume,
+}
+
+enum SubtitleStatus {
+    Idle,
+    Loading,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Open,
+    Append,
+    Folder,
+    Album,
+    Subtitle,
+}
+
+pub struct Player {
+    focus: FocusHandle,
+    engine: Result<Arc<Mpv>, String>,
+    media: Option<Media>,
+    torrent: Option<torrent::Worker>,
+    ed2k_download: Option<(ed2k::Download, f64)>,
+    resume_torrent: bool,
+    stopped_torrents: Vec<torrent::Worker>,
+    slide: Option<Slide>,
+    slide_seconds: u64,
+    path: Option<PathBuf>,
+    name: Option<SharedString>,
+    playback: Playback,
+    frame: Option<Arc<RenderImage>>,
+    error: Option<String>,
+    volume: f64,
+    muted: bool,
+    speed: usize,
+    seek_preview: Option<f64>,
+    drag: Option<Slider>,
+    drag_seek: Option<(Instant, f64)>,
+    seek_committed: bool,
+    hover: Option<(f64, Pixels)>,
+    previews: Option<PreviewDecoder>,
+    preview_time: Option<PreviewTime>,
+    thumbnail: Option<(PreviewTime, Arc<RenderImage>)>,
+    media_generation: u64,
+    subtitles_open: bool,
+    subtitles: Vec<Track>,
+    subtitle_status: SubtitleStatus,
+    online_subtitles: online_subtitles::Search,
+    smart: smart_subtitles::SmartSubtitles,
+    queue: Queue,
+    sidebar_open: bool,
+    page: Page,
+    library: Library,
+    saved_library: Library,
+    library_path: Option<PathBuf>,
+    library_error: Option<String>,
+    last_save: Instant,
+    track_history: bool,
+    source: Option<Source>,
+    audio_tracks: Vec<Track>,
+    export_state: Option<ExportState>,
+    video_export: Option<gpui::WindowHandle<VideoExportWindow>>,
+    chapters: Vec<Chapter>,
+    metadata: Metadata,
+    album_art: bool,
+    jump_input: Option<String>,
+    notice: Option<String>,
+    mini: Option<gpui::WindowHandle<mini::MiniPlayer>>,
+    actual_size: bool,
+    redraw: bool,
+}
+
+impl Player {
+    pub fn new(
+        paths: Vec<PathBuf>,
+        library_path: Option<PathBuf>,
+        library: Result<Library, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let engine = std::env::current_exe()
+            .map_err(|error| error.to_string())
+            .and_then(|exe| {
+                #[cfg(target_os = "windows")]
+                let library = exe.with_file_name("libmpv-2.dll");
+                #[cfg(target_os = "macos")]
+                let library = exe.parent().unwrap().join("../Frameworks/libmpv.2.dylib");
+                Mpv::load(&library)
+            });
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let library_error = library.as_ref().err().cloned();
+        let library = library.unwrap_or_default();
+        let speed = SPEEDS
+            .iter()
+            .position(|&speed| speed == library.speed)
+            .unwrap_or(2);
+        let mut player = Self {
+            focus,
+            error: engine.as_ref().err().cloned(),
+            engine,
+            media: None,
+            torrent: None,
+            ed2k_download: None,
+            resume_torrent: false,
+            stopped_torrents: Vec::new(),
+            slide: None,
+            slide_seconds: 5,
+            path: None,
+            name: None,
+            playback: Playback::default(),
+            frame: None,
+            volume: library.volume.clamp(0.0, 100.0),
+            muted: library.muted,
+            speed,
+            seek_preview: None,
+            drag: None,
+            drag_seek: None,
+            seek_committed: false,
+            hover: None,
+            previews: None,
+            preview_time: None,
+            thumbnail: None,
+            media_generation: 0,
+            subtitles_open: false,
+            subtitles: Vec::new(),
+            subtitle_status: SubtitleStatus::Idle,
+            online_subtitles: online_subtitles::Search::default(),
+            smart: smart_subtitles::SmartSubtitles::default(),
+            queue: Queue {
+                order: library.play_order,
+                ..Queue::default()
+            },
+            sidebar_open: false,
+            page: Page::Queue,
+            saved_library: library.clone(),
+            library,
+            library_path,
+            library_error,
+            last_save: Instant::now(),
+            track_history: false,
+            source: None,
+            audio_tracks: Vec::new(),
+            export_state: None,
+            video_export: None,
+            chapters: Vec::new(),
+            metadata: Metadata::default(),
+            album_art: false,
+            jump_input: None,
+            notice: None,
+            mini: None,
+            actual_size: false,
+            redraw: false,
+        };
+        if !paths.is_empty() {
+            player.add_paths(paths, true, window, cx);
+        }
+        cx.on_app_quit(|player, _| {
+            player.export_state = None;
+            player.save_library();
+            player.media = None;
+            player.smart = smart_subtitles::SmartSubtitles::default();
+            player.torrent = None;
+            player.ed2k_download = None;
+            player.stopped_torrents.clear();
+            async {}
+        })
+        .detach();
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = view.update(cx, |player, cx| {
+                player.capture_window(window);
+                player.save_library();
+                player.export_state = None;
+                player.close_mini(cx);
+                player.close_video_export(cx);
+            });
+            true
+        });
+        cx.observe_window_bounds(window, |player, window, _| player.capture_window(window))
+            .detach();
+        cx.spawn_in(window, async move |view, cx| {
+            let mut interval = Duration::from_millis(12);
+            loop {
+                cx.background_executor().timer(interval).await;
+                let Ok(next) = view.update_in(cx, |player, window, cx| player.tick(window, cx))
+                else {
+                    break;
+                };
+                interval = next;
+            }
+        })
+        .detach();
+        player
+    }
+
+    fn capture_window(&mut self, window: &Window) {
+        if let gpui::WindowBounds::Windowed(bounds) = window.window_bounds() {
+            self.library.window_size =
+                Some((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+        }
+    }
+
+    fn record_position(&mut self) {
+        if !self.track_history || !self.playback.ready {
+            return;
+        }
+        if let Some(source) = &self.source {
+            if source.is_photo() {
+                self.library.record(source, 0.0, 0.0);
+            } else if self
+                .media
+                .as_ref()
+                .is_some_and(|media| media.restart_count > 0)
+            {
+                let seconds = if self.playback.seekable && !self.playback.ended {
+                    self.playback.position
+                } else {
+                    0.0
+                };
+                self.library.record(source, seconds, self.playback.duration);
+            }
+        }
+    }
+
+    fn save_library(&mut self) {
+        self.record_position();
+        self.library.volume = self.volume;
+        self.library.muted = self.muted;
+        self.library.speed = SPEEDS[self.speed];
+        self.library.play_order = self.queue.order;
+        self.last_save = Instant::now();
+        if self.library != self.saved_library
+            && let Some(path) = &self.library_path
+        {
+            match self.library.save(path) {
+                Ok(()) => {
+                    self.saved_library = self.library.clone();
+                    self.library_error = None;
+                }
+                Err(error) => self.library_error = Some(format!("无法保存播放记录 · {error}")),
+            }
+        }
+    }
+
+    pub(crate) fn add_paths(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        play_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.iter().all(|path| is_photo(path) && path.is_file()) {
+            paths.sort();
+        }
+        self.save_library();
+        let mut first = None;
+        for path in paths {
+            let mut album_photo = None;
+            let files = if path.is_dir() {
+                match media_files(&path, false) {
+                    Ok(files) if !files.is_empty() => {
+                        if files.iter().all(|file| is_photo(file)) {
+                            album_photo = std::path::absolute(&path).ok().and_then(|folder| {
+                                self.library.album_photo(&folder).map(ToOwned::to_owned)
+                            });
+                        }
+                        files
+                    }
+                    Ok(_) => {
+                        self.error = Some(format!("文件夹中没有媒体 · {}", path.display()));
+                        continue;
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("无法读取文件夹 · {error}"));
+                        continue;
+                    }
+                }
+            } else {
+                vec![path]
+            };
+            let mut folder_first = None;
+            let mut folder_resume = None;
+            for path in files {
+                match std::path::absolute(&path) {
+                    Ok(path) => {
+                        let is_album_photo = album_photo.as_ref() == Some(&path);
+                        let index = self.queue.add(Source::from_path(path));
+                        folder_first.get_or_insert(index);
+                        if is_album_photo {
+                            folder_resume = Some(index);
+                        }
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+            first = first.or(folder_resume.or(folder_first));
+        }
+        if let Some(index) = first
+            && (play_now || !self.has_source() && self.queue.current.is_none())
+        {
+            self.play_item(index, true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn play_item(
+        &mut self,
+        index: usize,
+        resume: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = self.queue.items[index].clone();
+        self.save_library();
+        let slide_paused = self.slide.is_some()
+            && self.playback.paused
+            && !self.playback.ended
+            && self.error.is_none();
+        let path = match &source {
+            Source::File(path) => Some(path.clone()),
+            _ => None,
+        };
+        let start = if resume {
+            self.library.resume_position(&source)
+        } else {
+            0.0
+        };
+        self.reset_media(window);
+        self.queue.current = Some(index);
+        self.name = Some(source.label().into());
+        self.source = Some(source.clone());
+        self.track_history = true;
+        if let Some(path) = path.as_ref().filter(|_| source.is_photo()) {
+            self.close_mini(cx);
+            self.open_slide(path.clone(), slide_paused, window, cx);
+            return;
+        }
+        if let Source::Torrent(input, file) = source {
+            self.close_mini(cx);
+            self.error = match self.engine.as_ref() {
+                Err(error) => Some(error.clone()),
+                Ok(_) => match torrent::Worker::start(input, file.map(|file| file.id)) {
+                    Ok(worker) => {
+                        self.torrent = Some(worker);
+                        self.resume_torrent = resume;
+                        None
+                    }
+                    Err(error) => Some(format!("无法启动 BT 下载 · {error}")),
+                },
+            };
+            cx.notify();
+            return;
+        }
+        if let Source::Ed2k(link) = source {
+            self.close_mini(cx);
+            self.error = match self.engine.as_ref() {
+                Err(error) => Some(error.clone()),
+                Ok(_) => match ed2k::Download::start(link) {
+                    Ok(download) => {
+                        self.ed2k_download = Some((download, start));
+                        None
+                    }
+                    Err(error) => Some(error),
+                },
+            };
+            cx.notify();
+            return;
+        }
+        let result = self
+            .engine
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|engine| Media::open(engine.clone(), &source, &self.library, start));
+        self.error = match result {
+            Ok(media) => {
+                self.media = Some(media);
+                self.path = path;
+                None
+            }
+            Err(error) => {
+                self.close_mini(cx);
+                Some(error)
+            }
+        };
+        cx.notify();
+    }
+
+    fn reset_media(&mut self, window: &mut Window) {
+        self.media_generation += 1;
+        self.media = None;
+        self.smart.reset();
+        self.stop_torrent();
+        self.ed2k_download = None;
+        self.slide = None;
+        self.path = None;
+        self.source = None;
+        self.track_history = false;
+        self.replace_frame(None, window);
+        self.playback = Playback::default();
+        self.reset_timeline(window);
+        self.subtitles.clear();
+        self.audio_tracks.clear();
+        self.chapters.clear();
+        self.metadata = Metadata::default();
+        self.album_art = false;
+        self.jump_input = None;
+        self.notice = None;
+        self.actual_size = false;
+        self.redraw = false;
+        self.subtitle_status = SubtitleStatus::Idle;
+        self.online_subtitles = online_subtitles::Search::default();
+    }
+
+    fn stop_torrent(&mut self) {
+        if let Some(mut worker) = self.torrent.take() {
+            worker.cancel();
+            self.stopped_torrents.push(worker);
+        }
+    }
+
+    fn poll_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stopped_torrents.retain(|worker| !worker.finished());
+        let Some(result) =
+            self.torrent
+                .as_ref()
+                .and_then(|worker| match worker.result.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("BT 会话已中断".into()))
+                    }
+                })
+        else {
+            return;
+        };
+        let result = result.and_then(|stream| {
+            let Some(Source::Torrent(input, _)) = &self.source else {
+                unreachable!("active BT source");
+            };
+            let resolved =
+                Source::Torrent(input.clone(), Some(stream.files[stream.selected].clone()));
+            self.name = Some(resolved.label().into());
+            if let Some(index) = self.queue.current
+                && let Source::Torrent(input, None) = &self.queue.items[index]
+            {
+                debug_assert_eq!(stream.selected, 0);
+                let input = input.clone();
+                self.queue.items.splice(
+                    index..=index,
+                    stream
+                        .files
+                        .into_iter()
+                        .map(|file| Source::Torrent(input.clone(), Some(file))),
+                );
+            }
+            let start = if self.resume_torrent {
+                self.library.resume_position(&resolved)
+            } else {
+                0.0
+            };
+            self.source = Some(resolved);
+            let engine = self.engine.as_ref().map_err(Clone::clone)?;
+            Media::open_torrent(engine.clone(), &stream.url, &self.library, start)
+        });
+        match result {
+            Ok(media) => self.media = Some(media),
+            Err(error) => {
+                self.reset_media(window);
+                self.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn next_item(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.queue.next(direction, false) {
+            self.play_item(index, Some(index) != self.queue.current, window, cx);
+        }
+    }
+
+    fn poll_ed2k(&mut self, cx: &mut Context<Self>) {
+        let Some((download, start)) = &self.ed2k_download else {
+            return;
+        };
+        let result = match download.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("eD2k 下载等待已中断".into()),
+        };
+        let result = result.and_then(|path| {
+            let engine = self.engine.as_ref().map_err(Clone::clone)?;
+            let media = Media::open(
+                engine.clone(),
+                &Source::File(path.clone()),
+                &self.library,
+                *start,
+            )?;
+            Ok((media, path))
+        });
+        self.ed2k_download = None;
+        self.error = match result {
+            Ok((media, path)) => {
+                self.media = Some(media);
+                self.path = Some(path);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        cx.notify();
+    }
+
+    fn pick(&mut self, kind: Picker, window: &Window, cx: &mut Context<Self>) {
+        let generation = self.media_generation;
+        let folder = matches!(kind, Picker::Folder | Picker::Album);
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: matches!(kind, Picker::Open | Picker::Append),
+            prompt: Some(
+                match kind {
+                    Picker::Open => "打开媒体",
+                    Picker::Append => "加入播放列表",
+                    Picker::Folder => "导入文件夹",
+                    Picker::Album => "打开照片文件夹",
+                    Picker::Subtitle => "打开字幕",
+                }
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            if let Ok(Ok(Some(paths))) = selected.await {
+                let _ = view.update_in(cx, |player, window, cx| {
+                    if kind == Picker::Album {
+                        if let Some(path) = paths.first() {
+                            player.open_album(path, true, window, cx);
+                        }
+                    } else if kind != Picker::Subtitle {
+                        player.add_paths(paths, kind == Picker::Open, window, cx);
+                    } else if player.media_generation == generation
+                        && let Some(path) = paths.first()
+                    {
+                        match path.to_str() {
+                            Some(location) => player.add_subtitle(location, "", cx),
+                            None => {
+                                player.subtitle_failed("字幕文件路径无法转换为 UTF-8".into(), cx)
+                            }
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn paste_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|text| Source::from_link(&text));
+        if let Some(source) = source {
+            let index = self.queue.add(source);
+            self.play_item(index, true, window, cx);
+        } else {
+            self.notice = Some("请先复制有效的 HTTP、HTTPS、磁力或 eD2k 媒体链接".into());
+            cx.notify();
+        }
+    }
+
+    fn paste_subtitle(&mut self, cx: &mut Context<Self>) {
+        let url = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|text| Url::parse(text.trim()).ok())
+            .filter(|url| url.scheme() == "https" && url.has_host());
+        let Some(url) = url else {
+            self.subtitle_failed("请先复制 HTTPS 字幕链接".into(), cx);
+            return;
+        };
+        let title = url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("远程字幕");
+        self.add_subtitle(url.as_str(), title, cx);
+    }
+
+    fn add_subtitle(&mut self, location: &str, title: &str, cx: &mut Context<Self>) {
+        if matches!(self.subtitle_status, SubtitleStatus::Loading) {
+            return;
+        }
+        if let Some(media) = &self.media {
+            match media.add_subtitle(location, title) {
+                Ok(()) => self.subtitle_status = SubtitleStatus::Loading,
+                Err(error) => self.subtitle_failed(error, cx),
+            }
+            cx.notify();
+        }
+    }
+
+    fn subtitle_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.subtitle_status = SubtitleStatus::Failed(error);
+        cx.notify();
+    }
+
+    fn select_subtitle(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        if let Some(media) = &self.media {
+            match media.select_subtitle(id) {
+                Ok(()) => {
+                    if self.smart.busy() {
+                        self.smart.cancel();
+                    }
+                    self.subtitles = media.subtitles();
+                    cx.notify();
+                }
+                Err(error) => self.subtitle_failed(error, cx),
+            }
+        }
+    }
+
+    fn rotate(&mut self, offset: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slide.is_some() {
+            self.rotate_slide(offset, window, cx);
+            return;
+        }
+        if self.playback.video
+            && !self.album_art
+            && let Some(media) = &mut self.media
+        {
+            self.error = media.rotate(offset).err();
+            self.hover_progress(None, cx);
+            cx.notify();
+        }
+    }
+
+    fn rotation_buttons(&self) -> gpui::Div {
+        let ready = self.frame.is_some();
+        div()
+            .flex()
+            .items_center()
+            .child(action_button(
+                "rotate-left",
+                Icon::RotateLeft,
+                "左转 90° · Shift+R",
+                RotateLeft,
+                ready,
+            ))
+            .child(action_button(
+                "rotate-right",
+                Icon::RotateRight,
+                "右转 90° · R",
+                RotateRight,
+                ready,
+            ))
+            .child(action_button(
+                "reset-rotation",
+                Icon::ResetRotation,
+                "恢复方向",
+                ResetRotation,
+                ready,
+            ))
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
+        self.poll_export(cx);
+        self.poll_torrent(window, cx);
+        self.poll_ed2k(cx);
+        self.poll_smart_subtitles(cx);
+        if self.last_save.elapsed() >= Duration::from_secs(5) {
+            let had_error = self.library_error.is_some();
+            self.save_library();
+            if had_error
+                || self.library_error.is_some()
+                || self.sidebar_open && self.page == Page::History
+            {
+                cx.notify();
+            }
+        }
+        if let Some((time, frame)) = self
+            .previews
+            .as_ref()
+            .and_then(|decoder| decoder.frames.try_iter().last())
+            && self.preview_time == Some(time)
+        {
+            if let Some((_, old)) = self.thumbnail.replace((time, render_image(frame))) {
+                let _ = window.drop_image(old);
+            }
+            cx.notify();
+        }
+        if self.slide.is_some() {
+            self.advance_slide(window, cx);
+            return Duration::from_millis(60);
+        }
+        let scrubbing = self.drag == Some(Slider::Progress);
+        if scrubbing
+            && let Some(position) = self.seek_preview
+            && self.media.as_ref().is_some_and(|media| !media.seeking())
+            && self.drag_seek.is_none_or(|(when, previous)| {
+                position != previous && when.elapsed() >= Duration::from_millis(90)
+            })
+        {
+            self.control(cx, |media| media.preview_seek(position));
+            self.drag_seek = Some((Instant::now(), position));
+        }
+        let Some(media) = self.media.as_mut() else {
+            return Duration::from_millis(100);
+        };
+        let redraw = std::mem::take(&mut self.redraw);
+        let result = media.playback().and_then(|state| {
+            let seek_result = if self.seek_committed {
+                media.take_seek_result()
+            } else {
+                None
+            };
+            let (width, height) = if scrubbing || self.seek_committed && seek_result.is_none() {
+                (960.0, 540.0)
+            } else if self.actual_size {
+                (f64::INFINITY, f64::INFINITY)
+            } else {
+                (1920.0, 1080.0)
+            };
+            let frame = media.render_frame(width, height, redraw || seek_result.is_some())?;
+            Ok((state, frame, seek_result))
+        });
+        match result {
+            Ok((state, frame, seek_result)) => {
+                let previous = std::mem::replace(&mut self.playback, state);
+                let caption_changed =
+                    self.smart.text(previous.position) != self.smart.text(state.position);
+                let subtitle_result = media.take_subtitle_result();
+                if (!previous.ready && state.ready) || matches!(subtitle_result, Some(Ok(()))) {
+                    self.subtitles = media.subtitles();
+                }
+                if let Some(result) = subtitle_result {
+                    self.subtitle_status = match result {
+                        Ok(()) => SubtitleStatus::Idle,
+                        Err(error) => SubtitleStatus::Failed(format!("无法加载字幕 · {error}")),
+                    };
+                    cx.notify();
+                }
+                if !previous.ready && state.ready {
+                    self.chapters = media.chapters();
+                    self.audio_tracks = media.audio_tracks();
+                    self.metadata = media.metadata();
+                    self.album_art = media.audio_only();
+                    if self.album_art || !media.has_video_track() {
+                        self.close_mini(cx);
+                    }
+                    self.save_library();
+                }
+                if let Some(result) = seek_result {
+                    self.seek_committed = false;
+                    self.seek_preview = None;
+                    if let Err(error) = result {
+                        self.error = Some(error);
+                    }
+                    cx.notify();
+                }
+                if !previous.ended && state.ended && !scrubbing && !self.seek_committed {
+                    self.save_library();
+                    if let Some(index) = self.queue.next(1, true) {
+                        let repeat = self.queue.current == Some(index);
+                        if repeat && state.seekable {
+                            self.toggle(window, cx);
+                        } else {
+                            self.play_item(index, !repeat, window, cx);
+                        }
+                        return Duration::from_millis(12);
+                    }
+                }
+                let has_frame = frame.is_some();
+                if let Some(frame) = frame {
+                    self.replace_frame(Some(render_image(frame)), window);
+                }
+                if has_frame
+                    || caption_changed
+                    || previous.ready != state.ready
+                    || previous.paused != state.paused
+                    || previous.ended != state.ended
+                    || previous.video != state.video
+                    || previous.buffering != state.buffering
+                    || previous.duration != state.duration
+                    || (previous.position * 4.0) as u64 != (state.position * 4.0) as u64
+                {
+                    cx.notify();
+                }
+                if scrubbing {
+                    return Duration::from_millis(33);
+                }
+                if !state.ready
+                    || self.seek_committed
+                    || self.hover.is_some()
+                    || (state.video && !state.paused && !state.ended)
+                {
+                    return Duration::from_millis(12);
+                }
+            }
+            Err(error) => {
+                self.save_library();
+                self.reset_media(window);
+                self.close_mini(cx);
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+        Duration::from_millis(60)
+    }
+
+    fn replace_frame(&mut self, frame: Option<Arc<RenderImage>>, window: &mut Window) {
+        if let Some(previous) = std::mem::replace(&mut self.frame, frame) {
+            let _ = window.drop_image(previous);
+        }
+    }
+
+    fn control(
+        &mut self,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&Media) -> Result<(), String>,
+    ) -> bool {
+        if let Some(media) = &self.media
+            && let Err(error) = apply(media)
+        {
+            self.error = Some(error);
+            cx.notify();
+            return false;
+        }
+        if self.media.is_some() {
+            self.error = None;
+        }
+        cx.notify();
+        true
+    }
+
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slide.is_some() {
+            self.toggle_slide(window, cx);
+            return;
+        }
+        let playback = self.playback;
+        if playback.ready {
+            if self.control(cx, |media| media.toggle(playback)) {
+                self.playback.paused = !(playback.ended || playback.paused);
+                if playback.ended {
+                    self.playback.position = 0.0;
+                    self.smart_seek();
+                }
+            }
+        } else if self.media.is_none()
+            && let Some(index) = self.queue.current.or_else(|| self.queue.next(1, false))
+        {
+            self.play_item(index, true, window, cx);
+        }
+    }
+
+    fn seek(&mut self, position: f64, cx: &mut Context<Self>) {
+        if self.playback.seekable && self.playback.duration > 0.0 {
+            let position = position.clamp(0.0, self.playback.duration);
+            if self.control(cx, |media| media.seek(position)) {
+                self.seek_committed = false;
+                self.seek_preview = None;
+                self.redraw = true;
+                self.playback.position = position;
+                self.smart_seek();
+            }
+        }
+    }
+
+    fn change_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
+        if self.slide.is_some() {
+            return;
+        }
+        let volume = volume.clamp(0.0, 100.0).round();
+        if self.volume != volume && self.control(cx, |media| media.set_volume(volume)) {
+            self.volume = volume;
+        }
+    }
+
+    fn mute(&mut self, cx: &mut Context<Self>) {
+        if self.slide.is_some() {
+            return;
+        }
+        let muted = !self.muted;
+        if self.control(cx, |media| media.set_muted(muted)) {
+            self.muted = muted;
+        }
+    }
+
+    fn cycle_speed(&mut self, cx: &mut Context<Self>) {
+        let speed = (self.speed + 1) % SPEEDS.len();
+        if self.control(cx, |media| media.set_speed(SPEEDS[speed])) {
+            self.speed = speed;
+        }
+    }
+
+    fn subtitle_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pending = matches!(self.subtitle_status, SubtitleStatus::Loading)
+            || self.smart.busy()
+            || self.online_subtitles.busy();
+        let status = match &self.subtitle_status {
+            SubtitleStatus::Idle => None,
+            SubtitleStatus::Loading => Some(("正在加载字幕", MUTED)),
+            SubtitleStatus::Failed(error) => Some((error.as_str(), 0xffbc9a)),
+        };
+        let choices = std::iter::once((
+            None,
+            "关闭字幕".to_owned(),
+            !self.smart.busy() && !self.subtitles.iter().any(|track| track.selected),
+        ))
+        .chain(
+            self.subtitles
+                .iter()
+                .map(|track| (Some(track.id), track.label.clone(), track.selected)),
+        );
+        div()
+            .rounded_lg()
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .p_2()
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        icon_button("add-subtitle", Icon::Folder, "打开字幕文件", !pending).when(
+                            !pending,
+                            |this| {
+                                this.on_click(cx.listener(|player, _, window, cx| {
+                                    player.pick(Picker::Subtitle, window, cx)
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "paste-subtitle",
+                            Icon::Link,
+                            "粘贴 HTTPS 字幕链接",
+                            !pending,
+                        )
+                        .when(!pending, |this| {
+                            this.on_click(cx.listener(|player, _, _, cx| player.paste_subtitle(cx)))
+                        }),
+                    )
+                    .when(self.playback.video && !self.album_art, |this| {
+                        this.child(self.search_subtitle_button(!pending, cx))
+                    }),
+            )
+            .child(self.smart_buttons(cx))
+            .child(self.online_subtitle_results(!pending, cx))
+            .child(
+                div()
+                    .id("subtitle-tracks")
+                    .max_h(px(104.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(choices.enumerate().map(|(index, (id, label, selected))| {
+                        let button = if id.is_none() {
+                            icon_button(
+                                ("subtitle-track", index),
+                                Icon::SubtitlesOff,
+                                label,
+                                if pending {
+                                    ButtonState::Disabled
+                                } else {
+                                    ButtonState::selected(selected)
+                                },
+                            )
+                        } else {
+                            button(
+                                ("subtitle-track", index),
+                                if pending {
+                                    ButtonState::Disabled
+                                } else {
+                                    ButtonState::selected(selected)
+                                },
+                            )
+                            .child(label)
+                        };
+                        button
+                            .max_w_full()
+                            .overflow_hidden()
+                            .when(!pending, |this| {
+                                this.on_click(cx.listener(move |player, _, _, cx| {
+                                    player.select_subtitle(id, cx)
+                                }))
+                            })
+                    })),
+            )
+            .when_some(status, |this, (text, color)| {
+                this.child(
+                    div()
+                        .px_2()
+                        .text_sm()
+                        .text_color(rgb(color))
+                        .child(text.to_owned()),
+                )
+            })
+    }
+
+    fn reset_timeline(&mut self, window: &mut Window) {
+        self.drag = None;
+        self.drag_seek = None;
+        self.seek_committed = false;
+        self.seek_preview = None;
+        self.hover = None;
+        self.preview_time = None;
+        self.previews = None;
+        if let Some((_, frame)) = self.thumbnail.take() {
+            let _ = window.drop_image(frame);
+        }
+    }
+
+    fn hover_progress(&mut self, target: Option<(f64, Pixels)>, cx: &mut Context<Self>) {
+        if self.hover == target {
+            return;
+        }
+        self.hover = target;
+        if let Some((seconds, _)) = target
+            && self.playback.video
+            && !self.album_art
+            && let (Ok(engine), Some(path), Some(media)) = (&self.engine, &self.path, &self.media)
+        {
+            let time = PreviewTime {
+                seconds: (seconds * 4.0).round() / 4.0,
+                rotation: media.rotation_offset(),
+            };
+            if self.preview_time != Some(time) {
+                self.previews
+                    .get_or_insert_with(|| PreviewDecoder::start(engine.clone(), path.clone()))
+                    .request(time);
+                self.preview_time = Some(time);
+            }
+        }
+        cx.notify();
+    }
+
+    fn slide(&mut self, slider: Slider, value: f64, cx: &mut Context<Self>) {
+        match slider {
+            Slider::Progress => {
+                let position = value * self.playback.duration;
+                if self.seek_preview.replace(position) != Some(position) {
+                    cx.notify();
+                }
+            }
+            Slider::Volume => self.change_volume(value * 100.0, cx),
+        }
+    }
+
+    fn finish_slide(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take() == Some(Slider::Progress) {
+            self.drag_seek = None;
+            if let (Some(position), Some(media)) = (self.seek_preview, &mut self.media) {
+                match media.commit_seek(position) {
+                    Ok(()) => {
+                        self.seek_committed = true;
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.seek_preview = None;
+                        self.redraw = true;
+                        self.error = Some(error);
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn slider(&self, slider: Slider, cx: &mut Context<Self>) -> gpui::Div {
+        let duration = self.playback.duration;
+        let enabled = slider == Slider::Volume || self.playback.seekable && duration > 0.0;
+        let value = match slider {
+            Slider::Progress if enabled => {
+                self.seek_preview.unwrap_or(self.playback.position) / duration
+            }
+            Slider::Progress => 0.0,
+            Slider::Volume => self.volume / 100.0,
+        };
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let measured = bounds.clone();
+        let motion_bounds = bounds.clone();
+        let release_bounds = bounds.clone();
+        let moved = cx.listener(move |player, event: &MouseMoveEvent, _, cx| {
+            let bounds = motion_bounds.get();
+            let value = fraction(bounds, event.position.x);
+            if player.drag == Some(slider) {
+                if event.dragging() {
+                    player.slide(slider, value, cx);
+                } else {
+                    player.finish_slide(cx);
+                }
+            }
+            if slider == Slider::Progress {
+                let target = (bounds.contains(&event.position) || player.drag == Some(slider))
+                    .then(|| hover_at(bounds, value, duration));
+                player.hover_progress(target, cx);
+            }
+        });
+        let released = cx.listener(move |player, event: &MouseUpEvent, _, cx| {
+            if event.button == MouseButton::Left && player.drag == Some(slider) {
+                let bounds = release_bounds.get();
+                let value = fraction(bounds, event.position.x);
+                player.slide(slider, value, cx);
+                player.finish_slide(cx);
+                if slider == Slider::Progress {
+                    let target = bounds
+                        .contains(&event.position)
+                        .then(|| hover_at(bounds, value, duration));
+                    player.hover_progress(target, cx);
+                }
+            }
+        });
+        let exited = cx.listener(move |player, event: &MouseExitEvent, _, cx| {
+            if event.pressed_button != Some(MouseButton::Left) && player.drag == Some(slider) {
+                player.finish_slide(cx);
+            }
+            if slider == Slider::Progress && player.drag != Some(slider) {
+                player.hover_progress(None, cx);
+            }
+        });
+        div()
+            .relative()
+            .h(px(24.0))
+            .child(
+                canvas(
+                    move |bounds, _, _| measured.set(bounds),
+                    move |bounds, _, window, _| {
+                        let center = bounds.center();
+                        let width = bounds.size.width * value.clamp(0.0, 1.0) as f32;
+                        let mut rail = fill(
+                            Bounds::new(
+                                point(bounds.left(), center.y - px(2.0)),
+                                size(bounds.size.width, px(4.0)),
+                            ),
+                            rgb(0x343335),
+                        );
+                        rail.corner_radii = px(2.0).into();
+                        window.paint_quad(rail);
+                        if enabled {
+                            if width > px(0.0) {
+                                let mut fill = fill(
+                                    Bounds::new(
+                                        point(bounds.left(), center.y - px(2.0)),
+                                        size(width, px(4.0)),
+                                    ),
+                                    rgb(ACCENT),
+                                );
+                                fill.corner_radii = px(2.0).into();
+                                window.paint_quad(fill);
+                            }
+                            let mut thumb = fill(
+                                Bounds::centered_at(
+                                    point(bounds.left() + width, center.y),
+                                    size(px(10.0), px(10.0)),
+                                ),
+                                rgb(ACCENT),
+                            );
+                            thumb.corner_radii = px(5.0).into();
+                            window.paint_quad(thumb);
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        moved(event, window, cx);
+                                    }
+                                },
+                            );
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        released(event, window, cx);
+                                    }
+                                },
+                            );
+                            window.on_mouse_event(
+                                move |event: &MouseExitEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        exited(event, window, cx);
+                                    }
+                                },
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .when(enabled, |this| {
+                this.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |player, event: &MouseDownEvent, _, cx| {
+                        let bounds = bounds.get();
+                        let value = fraction(bounds, event.position.x);
+                        player.drag = Some(slider);
+                        if slider == Slider::Progress {
+                            player.drag_seek = None;
+                            player.seek_committed = false;
+                            player.smart_seek();
+                            player.hover_progress(Some(hover_at(bounds, value, duration)), cx);
+                        }
+                        player.slide(slider, value, cx);
+                    }),
+                )
+            })
+    }
+
+    fn timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.slider(Slider::Progress, cx)
+            .flex_1()
+            .min_w_0()
+            .when_some(self.hover, |this, (seconds, left)| {
+                let thumbnail = self
+                    .thumbnail
+                    .as_ref()
+                    .filter(|(time, _)| Some(*time) == self.preview_time);
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(30.0))
+                        .left(left)
+                        .w(px(PREVIEW_WIDTH))
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(SURFACE))
+                        .when(self.playback.video && !self.album_art, |this| {
+                            this.child(div().relative().h(px(106.0)).bg(rgb(STAGE)).when_some(
+                                thumbnail,
+                                |this, (_, frame)| {
+                                    this.child(
+                                        img(frame.clone())
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .py_1()
+                                .text_center()
+                                .text_color(rgb(TEXT))
+                                .child(clock(seconds)),
+                        ),
+                )
+            })
+    }
+
+    fn controls(
+        &self,
+        fullscreen: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let position = self.seek_preview.unwrap_or(self.playback.position);
+        let speed = SPEEDS[self.speed];
+        let speed_label = format!("{speed}×");
+        let speed_hint: SharedString = format!("切换播放倍速 · 当前 {speed_label}").into();
+        let (play_icon, play_label) = if self.playback.ended {
+            (Icon::Replay, "重播 · 空格")
+        } else if self.playback.ready && !self.playback.paused {
+            (Icon::Pause, "暂停 · 空格")
+        } else {
+            (Icon::Play, "播放 · 空格")
+        };
+        let photo = self.slide.is_some();
+        let play_enabled = self.playback.ready
+            || self.error.is_some() && photo
+            || !self.has_source() && !self.queue.items.is_empty();
+        let sources = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(action_button("open", Icon::Folder, OPEN_HINT, Open, true))
+            .child(action_button(
+                "open-url",
+                Icon::Link,
+                LINK_HINT,
+                OpenLink,
+                true,
+            ))
+            .child(action_button(
+                "stop",
+                Icon::Stop,
+                "停止 · X",
+                Stop,
+                self.has_source(),
+            ))
+            .when(photo, |this| this.child(self.rotation_buttons()));
+        let playback = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(action_button(
+                "previous",
+                Icon::Previous,
+                if photo {
+                    "上一张 · ←"
+                } else {
+                    "上一项 · Page Up"
+                },
+                Previous,
+                self.queue.current.is_some_and(|index| index > 0)
+                    || self.queue.order.wraps() && !self.queue.items.is_empty(),
+            ))
+            .when(!photo, |this| {
+                this.child(action_button(
+                    "back",
+                    Icon::Back,
+                    "后退 5 秒 · ←",
+                    Back,
+                    self.playback.duration > 0.0,
+                ))
+            })
+            .child(
+                action_button(
+                    "play",
+                    play_icon,
+                    play_label,
+                    Toggle,
+                    ButtonState::primary(play_enabled),
+                )
+                .w(px(56.0))
+                .h(px(42.0))
+                .rounded_full(),
+            )
+            .when(!photo, |this| {
+                this.child(action_button(
+                    "forward",
+                    Icon::Forward,
+                    "前进 5 秒 · →",
+                    Forward,
+                    self.playback.duration > 0.0,
+                ))
+            })
+            .child(action_button(
+                "next",
+                Icon::Next,
+                if photo {
+                    "下一张 · →"
+                } else {
+                    "下一项 · Page Down"
+                },
+                Next,
+                self.queue.current.is_none_or(|index| {
+                    index + 1 < self.queue.items.len() || self.queue.order.wraps()
+                }) && !self.queue.items.is_empty(),
+            ));
+        let display = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(photo, |this| this.child(self.slide_controls(cx)))
+            .when(!photo, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(action_button(
+                            "mute",
+                            if self.muted {
+                                Icon::Muted
+                            } else {
+                                Icon::Volume
+                            },
+                            if self.muted {
+                                "取消静音 · M"
+                            } else {
+                                "静音 · M"
+                            },
+                            Mute,
+                            ButtonState::selected(self.muted),
+                        ))
+                        .child(self.slider(Slider::Volume, cx).w(px(if compact {
+                            64.0
+                        } else {
+                            80.0
+                        })))
+                        .child(
+                            div()
+                                .w(px(38.0))
+                                .text_right()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(format!("{}%", self.volume as u32)),
+                        ),
+                )
+                .child(
+                    button("speed", ButtonState::selected(speed != 1.0))
+                        .w(px(50.0))
+                        .px_0()
+                        .child(speed_label)
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(speed_hint.clone())).into())
+                        .on_click(cx.listener(|player, _, _, cx| player.cycle_speed(cx))),
+                )
+            })
+            .child(action_button(
+                "fullscreen",
+                if fullscreen {
+                    Icon::ExitFullscreen
+                } else {
+                    Icon::Fullscreen
+                },
+                if fullscreen {
+                    "退出全屏 · Esc"
+                } else {
+                    "全屏 · F"
+                },
+                Fullscreen,
+                ButtonState::selected(fullscreen),
+            ));
+        let buttons = if compact {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().flex().justify_center().child(playback))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(sources)
+                        .child(display),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(div().flex().flex_1().child(sources))
+                .child(playback)
+                .child(div().flex().flex_1().justify_end().child(display))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .px(if compact { px(14.0) } else { px(24.0) })
+            .pt_3()
+            .pb_4()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(SURFACE))
+            .when(!photo, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(div().flex_none().min_w(px(58.0)).child(clock(position)))
+                        .child(self.timeline(cx))
+                        .child(
+                            div()
+                                .flex_none()
+                                .min_w(px(58.0))
+                                .text_right()
+                                .child(clock(self.playback.duration)),
+                        ),
+                )
+            })
+            .child(buttons)
+    }
+}
+
+impl Render for Player {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fullscreen = window.is_fullscreen();
+        let export_available = self.can_export_video();
+        let label = self.name.clone().unwrap_or_default();
+        let audio = self.playback.ready && (!self.playback.video || self.album_art);
+        let title = self
+            .metadata
+            .title
+            .clone()
+            .unwrap_or_else(|| label.to_string());
+        let audio_detail = [
+            self.metadata.artist.as_deref(),
+            self.metadata.album.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let stage = div()
+            .id("video")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(STAGE));
+        let stage = if audio {
+            stage
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .gap_3()
+                .p_4()
+                .cursor_pointer()
+                .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx)))
+                .when_some(self.frame.clone(), |this, frame| {
+                    this.child(
+                        img(frame)
+                            .size(px(148.0))
+                            .max_h_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                })
+                .when(self.frame.is_none(), |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(56.0))
+                            .rounded_full()
+                            .bg(rgb(SELECTED))
+                            .child(Icon::Audio.element(ACCENT)),
+                    )
+                })
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .when(!audio_detail.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(audio_detail),
+                    )
+                })
+        } else if let Some(frame) = &self.frame {
+            stage
+                .cursor_pointer()
+                .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx)))
+                .child(video_image(
+                    frame.clone(),
+                    if self.slide.is_some() {
+                        AspectRatio::Original
+                    } else {
+                        self.library.aspect_ratio
+                    },
+                    self.actual_size,
+                ))
+        } else {
+            let (symbol, heading, detail) = if let Some(error) = &self.error {
+                ("!", "无法播放", error.clone())
+            } else if self.queue.current.is_some() && !self.has_source() {
+                ("", "播放已停止", label.to_string())
+            } else if self.torrent.is_some() {
+                let status = if self.media.is_some() {
+                    "正在缓冲 BT 分片"
+                } else {
+                    "正在获取 BT 文件列表"
+                };
+                ("▶", status, label.to_string())
+            } else if self.ed2k_download.is_some() {
+                ("▶", "等待 aMule 下载完成", label.to_string())
+            } else if self.has_source() {
+                ("▶", "正在载入", label.to_string())
+            } else {
+                ("", "打开媒体", "将音视频、照片或文件夹拖到这里".into())
+            };
+            stage
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .gap_3()
+                .p_6()
+                .when(symbol.is_empty(), |this| {
+                    this.child(
+                        action_button("open-stage", Icon::Folder, OPEN_HINT, Open, true)
+                            .size(px(64.0))
+                            .rounded_full()
+                            .bg(rgb(SELECTED))
+                            .border_1()
+                            .border_color(rgb(0x634a36)),
+                    )
+                })
+                .when(!symbol.is_empty(), |this| {
+                    this.child(div().text_xl().text_color(rgb(ACCENT)).child(symbol))
+                })
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .max_w(px(490.0))
+                        .text_center()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(detail),
+                )
+        };
+        let stage = stage.when_some(self.smart_caption(), |this, text| {
+            this.child(smart_subtitles::caption(text, false))
+        });
+        div()
+            .id("player")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(SURFACE))
+            .text_color(rgb(TEXT))
+            .on_drop(cx.listener(|player, files: &ExternalPaths, window, cx| {
+                player.add_paths(files.paths().to_vec(), true, window, cx);
+            }))
+            .on_action(
+                cx.listener(|player, _: &Open, window, cx| player.pick(Picker::Open, window, cx)),
+            )
+            .on_action(
+                cx.listener(|player, _: &OpenLink, window, cx| player.paste_media(window, cx)),
+            )
+            .on_action(cx.listener(|player, _: &OpenAlbum, window, cx| {
+                player.pick(Picker::Album, window, cx)
+            }))
+            .on_action(cx.listener(|player, _: &ShowSidebar, _, cx| {
+                player.sidebar_open = !player.sidebar_open;
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|player, _: &Previous, window, cx| player.next_item(-1, window, cx)),
+            )
+            .on_action(cx.listener(|player, _: &Next, window, cx| player.next_item(1, window, cx)))
+            .on_action(cx.listener(|player, _: &Stop, window, cx| {
+                if player.has_source() {
+                    player.save_library();
+                    player.reset_media(window);
+                    player.close_mini(cx);
+                    player.error = None;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|player, _: &Jump, _, cx| {
+                if player.playback.duration > 0.0 {
+                    player.jump_input = if player.jump_input.is_some() {
+                        None
+                    } else {
+                        Some(String::new())
+                    };
+                    player.notice = None;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|player, _: &Snapshot, window, cx| player.snapshot(window, cx)))
+            .on_action(
+                cx.listener(|player, _: &ExtractAudio, window, cx| player.export_audio(window, cx)),
+            )
+            .on_action(cx.listener(|player, _: &ExportVideo, window, cx| {
+                player.open_video_export(window, cx)
+            }))
+            .on_action(cx.listener(|player, _: &ActualSize, _, cx| {
+                if player.playback.video && !player.album_art {
+                    player.actual_size = !player.actual_size;
+                    player.redraw = true;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|player, _: &PictureInPicture, window, cx| {
+                player.picture_in_picture(window, cx)
+            }))
+            .on_action(
+                cx.listener(|player, _: &PreviousChapter, _, cx| player.step_chapter(-1, cx)),
+            )
+            .on_action(cx.listener(|player, _: &NextChapter, _, cx| player.step_chapter(1, cx)))
+            .on_key_down(cx.listener(|player, event: &gpui::KeyDownEvent, _, cx| {
+                player.jump_key(event, cx);
+            }))
+            .on_action(cx.listener(|player, _: &RotateLeft, window, cx| {
+                player.rotate(Some(-90), window, cx)
+            }))
+            .on_action(cx.listener(|player, _: &RotateRight, window, cx| {
+                player.rotate(Some(90), window, cx)
+            }))
+            .on_action(
+                cx.listener(|player, _: &ResetRotation, window, cx| {
+                    player.rotate(None, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|player, _: &ShowSubtitles, _, cx| {
+                if player.playback.ready && player.slide.is_none() {
+                    player.subtitles_open = !player.subtitles_open;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|player, _: &Toggle, window, cx| player.toggle(window, cx)))
+            .on_action(cx.listener(|player, _: &Back, window, cx| {
+                if player.slide.is_some() {
+                    player.next_item(-1, window, cx)
+                } else {
+                    player.seek(player.playback.position - 5.0, cx)
+                }
+            }))
+            .on_action(cx.listener(|player, _: &Forward, window, cx| {
+                if player.slide.is_some() {
+                    player.next_item(1, window, cx)
+                } else {
+                    player.seek(player.playback.position + 5.0, cx)
+                }
+            }))
+            .on_action(cx.listener(|player, _: &VolumeUp, _, cx| {
+                player.change_volume(player.volume + 5.0, cx)
+            }))
+            .on_action(cx.listener(|player, _: &VolumeDown, _, cx| {
+                player.change_volume(player.volume - 5.0, cx)
+            }))
+            .on_action(cx.listener(|player, _: &Mute, _, cx| player.mute(cx)))
+            .on_action(|_: &Fullscreen, window, _| window.toggle_fullscreen())
+            .on_action(cx.listener(|player, _: &LeaveFullscreen, window, cx| {
+                if player.jump_input.take().is_some() {
+                    player.notice = None;
+                    cx.notify();
+                } else if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(50.0))
+                    .px_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(label),
+                    )
+                    .child(action_button(
+                        "open-album",
+                        Icon::Album,
+                        "打开照片文件夹",
+                        OpenAlbum,
+                        true,
+                    ))
+                    .when(self.playback.ready && self.slide.is_none(), |this| {
+                        this.child(action_button(
+                            "subtitles",
+                            Icon::Subtitles,
+                            if self.subtitles_open {
+                                "收起字幕面板 · S"
+                            } else {
+                                "展开字幕面板 · S"
+                            },
+                            ShowSubtitles,
+                            ButtonState::selected(self.subtitles_open),
+                        ))
+                    })
+                    .when(
+                        self.frame.is_some() && self.playback.video && !self.album_art,
+                        |this| {
+                            this.when(self.slide.is_none(), |this| {
+                                this.child(self.rotation_buttons().gap_1())
+                            })
+                            .child(action_button(
+                                "snapshot",
+                                Icon::Camera,
+                                "保存截图 · C",
+                                Snapshot,
+                                self.frame.is_some(),
+                            ))
+                            .when(self.audio_export_source().is_some(), |this| {
+                                this.child(action_button(
+                                    "extract-audio",
+                                    Icon::ExportAudio,
+                                    "提取当前音轨为 WAV",
+                                    ExtractAudio,
+                                    self.export_state.is_none(),
+                                ))
+                            })
+                            .when(export_available, |this| {
+                                this.child(action_button(
+                                    "export-video",
+                                    Icon::ExportVideo,
+                                    "导出视频为 MP4",
+                                    ExportVideo,
+                                    ButtonState::selected(self.video_export.is_some()),
+                                ))
+                            })
+                            .child(action_button(
+                                "actual-size",
+                                Icon::ActualSize,
+                                if self.actual_size {
+                                    "适应窗口 · Z"
+                                } else {
+                                    "原始尺寸 · Z"
+                                },
+                                ActualSize,
+                                ButtonState::selected(self.actual_size),
+                            ))
+                            .when(self.slide.is_none(), |this| {
+                                this.child(action_button(
+                                    "mini-window",
+                                    Icon::PictureInPicture,
+                                    if self.mini.is_some() {
+                                        "关闭画中画 · I"
+                                    } else {
+                                        "打开画中画 · I"
+                                    },
+                                    PictureInPicture,
+                                    ButtonState::selected(self.mini.is_some()),
+                                ))
+                            })
+                        },
+                    )
+                    .child(action_button(
+                        "jump",
+                        Icon::Clock,
+                        "跳转到时间 · J",
+                        Jump,
+                        self.playback.duration > 0.0,
+                    ))
+                    .child(action_button(
+                        "side-panel",
+                        Icon::Sidebar,
+                        if self.sidebar_open {
+                            "收起侧边栏 · P"
+                        } else {
+                            "展开侧边栏 · P"
+                        },
+                        ShowSidebar,
+                        ButtonState::selected(self.sidebar_open),
+                    )),
+            )
+            .when(self.subtitles_open, |this| {
+                this.when(self.playback.ready && self.slide.is_none(), |this| {
+                    this.child(self.subtitle_panel(cx))
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(stage)
+                    .when(self.sidebar_open, |this| this.child(self.sidebar(cx))),
+            )
+            .when_some(self.jump_input.as_deref(), |this, input| {
+                this.child(self.jump_bar(input, cx))
+            })
+            .when_some(self.export_progress(cx), |this, progress| {
+                this.child(progress)
+            })
+            .when_some(
+                self.notice
+                    .as_deref()
+                    .or_else(|| {
+                        (self.frame.is_some() || audio)
+                            .then_some(self.error.as_deref())
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (self.torrent.is_some() && self.playback.buffering)
+                            .then_some("正在缓冲 BT 分片")
+                    }),
+                |this, message| {
+                    this.child(
+                        div()
+                            .px_5()
+                            .py_1()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(message.to_owned()),
+                    )
+                },
+            )
+            .child(self.controls(fullscreen, window.viewport_size().width < px(850.0), cx))
+    }
+}
+
+enum ButtonState {
+    Default,
+    Selected,
+    Primary,
+    Disabled,
+}
+
+impl ButtonState {
+    fn selected(selected: bool) -> Self {
+        if selected {
+            Self::Selected
+        } else {
+            Self::Default
+        }
+    }
+
+    fn primary(enabled: bool) -> Self {
+        if enabled {
+            Self::Primary
+        } else {
+            Self::Disabled
+        }
+    }
+
+    fn color(&self) -> u32 {
+        match self {
+            Self::Default => TEXT,
+            Self::Selected => ACCENT,
+            Self::Primary => STAGE,
+            Self::Disabled => 0x757271,
+        }
+    }
+}
+
+impl From<bool> for ButtonState {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Default
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+fn video_image(
+    frame: Arc<RenderImage>,
+    aspect_ratio: AspectRatio,
+    actual_size: bool,
+) -> gpui::AnyElement {
+    if !actual_size && let Some((width, height)) = aspect_ratio.dimensions() {
+        let dimensions = size(DevicePixels(width), DevicePixels(height));
+        return canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let bounds = ObjectFit::Contain.get_bounds(bounds, dimensions);
+                if let Err(error) = window.paint_image(bounds, Default::default(), frame, 0, false)
+                {
+                    eprintln!("无法绘制视频画面 · {error}");
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+        .into_any_element();
+    }
+
+    img(frame)
+        .absolute()
+        .inset_0()
+        .size_full()
+        .object_fit(if actual_size {
+            ObjectFit::None
+        } else {
+            ObjectFit::Contain
+        })
+        .into_any_element()
+}
+
+fn button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::Div> {
+    let color = state.color();
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .h(px(36.0))
+        .px_2()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color))
+        .map(|this| match state {
+            ButtonState::Default => this.cursor_pointer().hover(|style| style.bg(rgb(0x323032))),
+            ButtonState::Selected => this
+                .cursor_pointer()
+                .bg(rgb(SELECTED))
+                .hover(|style| style.bg(rgb(0x493526))),
+            ButtonState::Primary => this
+                .cursor_pointer()
+                .bg(rgb(ACCENT))
+                .hover(|style| style.bg(rgb(0xffce95))),
+            ButtonState::Disabled => this.cursor_default(),
+        })
+}
+
+struct Tooltip(SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(SURFACE))
+            .px_2()
+            .py_1()
+            .text_sm()
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
+    }
+}
+
+fn icon_button(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    state: impl Into<ButtonState>,
+) -> gpui::Stateful<gpui::Div> {
+    let state = state.into();
+    let color = state.color();
+    let label = label.into();
+    button(id, state)
+        .w(px(36.0))
+        .child(icon.element(color))
+        .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into())
+}
+
+fn action_button(
+    id: &'static str,
+    icon: Icon,
+    label: &str,
+    action: impl Action,
+    state: impl Into<ButtonState>,
+) -> gpui::Stateful<gpui::Div> {
+    let state = state.into();
+    let enabled = !matches!(state, ButtonState::Disabled);
+    icon_button(id, icon, label.to_owned(), state).when(enabled, move |this| {
+        this.on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    })
+}
+
+fn render_image(frame: VideoFrame) -> Arc<RenderImage> {
+    let rgba =
+        RgbaImage::from_raw(frame.width, frame.height, frame.bgra).expect("packed BGRA frame");
+    Arc::new(RenderImage::new([Frame::new(rgba)]))
+}
+
+fn hover_at(bounds: Bounds<Pixels>, fraction: f64, duration: f64) -> (f64, Pixels) {
+    let left = bounds.size.width * fraction as f32 - px(PREVIEW_WIDTH / 2.0);
+    (
+        fraction * duration,
+        left.clamp(
+            px(0.0),
+            (bounds.size.width - px(PREVIEW_WIDTH)).max(px(0.0)),
+        ),
+    )
+}
+
+fn fraction(bounds: Bounds<Pixels>, x: Pixels) -> f64 {
+    f64::from((f32::from(x - bounds.origin.x) / f32::from(bounds.size.width)).clamp(0.0, 1.0))
+}
+
+fn clock(seconds: f64) -> String {
+    let seconds = seconds as u64;
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}

@@ -1,0 +1,212 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use gpui::http_client::Url;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, Session,
+    SessionOptions,
+    http_api::{HttpApi, HttpApiOptions},
+};
+use librqbit_dualstack_sockets::{BindOpts, TcpListener};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Input {
+    File(PathBuf),
+    Url(Url),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct File {
+    pub info_hash: String,
+    pub id: usize,
+    pub name: String,
+}
+
+pub struct Stream {
+    pub url: Url,
+    pub files: Vec<File>,
+    pub selected: usize,
+}
+
+pub struct Worker {
+    pub result: Receiver<Result<Stream, String>>,
+    cancel: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub fn start(input: Input, file_id: Option<usize>) -> std::io::Result<Self> {
+        let (send, result) = mpsc::channel();
+        let (cancel, stopped) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("solo-bt".into())
+            .spawn(move || {
+                let run = || -> Result<(), String> {
+                    let cache = tempfile::Builder::new()
+                        .prefix("solo-player-bt-")
+                        .tempdir()
+                        .map_err(|error| format!("无法创建 BT 缓存 · {error}"))?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| format!("无法启动 BT 引擎 · {error}"))?;
+                    runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = stopped => Ok(()),
+                            result = serve(input, file_id, cache.path(), &send) => result,
+                        }
+                    })
+                };
+                if let Err(error) = run() {
+                    let _ = send.send(Err(error));
+                }
+            })?;
+        Ok(Self {
+            result,
+            cancel: Some(cancel),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.take();
+    }
+
+    pub fn finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn serve(
+    input: Input,
+    file_id: Option<usize>,
+    cache: &Path,
+    send: &mpsc::Sender<Result<Stream, String>>,
+) -> Result<(), String> {
+    let source = match input {
+        Input::File(path) => AddTorrent::from_bytes(
+            std::fs::read(path).map_err(|error| format!("无法读取种子 · {error}"))?,
+        ),
+        Input::Url(url) => AddTorrent::from_url(url.to_string()),
+    };
+    let session = Session::new_with_opts(
+        cache.to_owned(),
+        SessionOptions {
+            dht: Some(DhtSessionConfig {
+                persistence: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|error| format!("无法启动 BT 会话 · {error:#}"))?;
+    let list = tokio::time::timeout(
+        Duration::from_secs(60),
+        session.add_torrent(
+            source,
+            Some(AddTorrentOptions {
+                list_only: true,
+                ..Default::default()
+            }),
+        ),
+    )
+    .await
+    .map_err(|_| "等待 BT 元数据超时，请检查链接和可用种源".to_owned())?
+    .map_err(|error| format!("无法解析种子 · {error:#}"))?;
+    let AddTorrentResponse::ListOnly(list) = list else {
+        return Err("BT 引擎未返回种子文件列表".into());
+    };
+    let info_hash = list.info_hash.as_string();
+    let files: Vec<_> = list
+        .info
+        .iter_file_details()
+        .enumerate()
+        .filter_map(|(id, details)| {
+            let name = details.filename.to_string();
+            (details.len > 0 && crate::library::is_audio_video(Path::new(&name))).then(|| File {
+                info_hash: info_hash.clone(),
+                id,
+                name,
+            })
+        })
+        .collect();
+    let selected = files
+        .iter()
+        .position(|file| file_id.is_none_or(|id| id == file.id))
+        .ok_or("种子中找不到所选音视频")?;
+    let file_id = files[selected].id;
+    let AddTorrentResponse::Added(torrent_id, handle) = session
+        .add_torrent(
+            AddTorrent::from_bytes(list.torrent_bytes),
+            Some(AddTorrentOptions {
+                only_files: Some(vec![file_id]),
+                initial_peers: Some(list.seen_peers),
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|error| format!("无法启动分片下载 · {error:#}"))?
+    else {
+        return Err("BT 引擎未启动分片下载".into());
+    };
+    handle
+        .wait_until_initialized()
+        .await
+        .map_err(|error| format!("无法初始化 BT 缓存 · {error:#}"))?;
+
+    let listener = TcpListener::bind_tcp(
+        ([127, 0, 0, 1], 0).into(),
+        BindOpts {
+            request_dualstack: false,
+            reuseport: false,
+            device: None,
+        },
+    )
+    .map_err(|error| format!("无法启动 BT 本地串流 · {error}"))?;
+    let password = format!("{:032x}", rand::random::<u128>());
+    let url = Url::parse(&format!(
+        "http://solo:{password}@{}/torrents/{torrent_id}/stream/{file_id}",
+        listener.bind_addr()
+    ))
+    .expect("valid loopback stream URL");
+    let server = HttpApi::new(
+        Api::new(session, None, None),
+        Some(HttpApiOptions {
+            read_only: true,
+            basic_auth: Some(("solo".into(), password)),
+            ..Default::default()
+        }),
+    );
+    if send
+        .send(Ok(Stream {
+            url,
+            files,
+            selected,
+        }))
+        .is_err()
+    {
+        return Ok(());
+    }
+    server
+        .make_http_api_and_run(listener, None)
+        .await
+        .map_err(|error| format!("BT 本地串流中断 · {error:#}"))
+}

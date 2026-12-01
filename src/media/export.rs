@@ -1,0 +1,189 @@
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use super::*;
+
+pub enum ExportFormat {
+    Audio(i64),
+    Speech { track: i64, start: f64, length: f64 },
+    Video(VideoExport),
+}
+
+#[derive(Clone, Copy)]
+pub struct VideoExport {
+    pub size: (i64, i64),
+    pub rotation: i64,
+    pub video_track: i64,
+    pub audio_track: Option<i64>,
+    pub duration: f64,
+    pub bitrate: Option<u32>,
+    pub fps: Option<u32>,
+    pub crf: u8,
+}
+
+impl Media {
+    pub fn export(
+        api: Arc<Mpv>,
+        input: &Path,
+        output: &Path,
+        format: ExportFormat,
+        cancelled: &AtomicBool,
+        progress: &AtomicU8,
+    ) -> Result<Option<u64>> {
+        if output.try_exists().map_err(|error| error.to_string())? {
+            return Err(format!("文件已存在 · {}", output.display()));
+        }
+        let input = Self::file_location(input)?;
+        let directory = output.parent().ok_or("无法确定保存目录")?;
+        let temp = tempfile::NamedTempFile::new_in(directory)
+            .map_err(|error| error.to_string())?
+            .into_temp_path();
+        let destination =
+            CString::new(Self::file_location(&temp)?).map_err(|error| error.to_string())?;
+        let audio = match &format {
+            ExportFormat::Audio(track) | ExportFormat::Speech { track, .. } => Some(*track),
+            ExportFormat::Video(video) => video.audio_track,
+        };
+        let audio_id =
+            CString::new(audio.map_or_else(|| "no".into(), |id| id.to_string())).unwrap();
+        let media = Self::create(api)?;
+        for (name, value) in [
+            (c"config", c"no"),
+            (c"sub", c"no"),
+            (c"sub-auto", c"no"),
+            (c"aid", &audio_id),
+            (c"o", &destination),
+        ] {
+            media.set_option(name, value)?;
+        }
+        match &format {
+            ExportFormat::Audio(_) | ExportFormat::Speech { .. } => {
+                for (name, value) in [
+                    (c"video", c"no"),
+                    (c"of", c"wav"),
+                    (c"oac", c"pcm_s16le"),
+                    (c"ofopts", c"rf64=auto"),
+                ] {
+                    media.set_option(name, value)?;
+                }
+            }
+            ExportFormat::Video(video) => media.configure_video_export(video)?,
+        }
+        if let ExportFormat::Speech { start, length, .. } = format {
+            for (name, value) in [
+                (c"audio-samplerate", c"16000"),
+                (c"audio-channels", c"mono"),
+                (c"hr-seek", c"yes"),
+            ] {
+                media.set_option(name, value)?;
+            }
+            media.set_option(c"start", &CString::new(start.to_string()).unwrap())?;
+            media.set_option(c"length", &CString::new(length.to_string()).unwrap())?;
+        }
+        media.initialize()?;
+        media.load_file(&input)?;
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let event = media.wait_event(0.1);
+            match event.id {
+                EVENT_FILE_LOADED => {
+                    if media.property(c"current-tracks/audio/id", FORMAT_INT64) != audio {
+                        return Err("无法读取所选音轨".into());
+                    }
+                    if let ExportFormat::Video(video) = &format
+                        && media.video_track() != Some(video.video_track)
+                    {
+                        return Err("无法读取所选视频轨".into());
+                    }
+                }
+                EVENT_NONE => {
+                    if let ExportFormat::Video(video) = &format {
+                        let elapsed = media.number(c"time-pos");
+                        let percent = (elapsed / video.duration * 100.0).clamp(0.0, 99.0);
+                        progress.fetch_max(percent as u8, Ordering::Relaxed);
+                    }
+                }
+                EVENT_END_FILE => {
+                    if media.end_reason(event)? == END_FILE_EOF {
+                        break;
+                    }
+                    return Err("编码中断".into());
+                }
+                EVENT_SHUTDOWN => return Err("编码中断".into()),
+                _ => {}
+            }
+        }
+        // Finish the container before publishing the file.
+        drop(media);
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let bytes = std::fs::metadata(&temp)
+            .map_err(|error| error.to_string())?
+            .len();
+        if bytes == 0 {
+            return Err("未生成媒体数据".into());
+        }
+        temp.persist_noclobber(output).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("文件已存在 · {}", output.display())
+            } else {
+                error.error.to_string()
+            }
+        })?;
+        Ok(Some(bytes))
+    }
+
+    fn configure_video_export(&self, video: &VideoExport) -> Result<()> {
+        let video_id = CString::new(video.video_track.to_string()).unwrap();
+        let (width, height) = video.size;
+        let mut filters = Self::rotation_filters(video.rotation);
+        if !filters.is_empty() {
+            filters.push(',');
+        }
+        if let Some(fps) = video.fps {
+            filters.push_str(&format!("fps={fps},"));
+        }
+        let filter = CString::new(format!(
+            "lavfi=[{filters}scale={width}:{height}:flags=lanczos,setsar=1,format=yuv420p]"
+        ))
+        .unwrap();
+        let audio_bitrate = if video.audio_track.is_some() {
+            video
+                .bitrate
+                .map_or(128_000, |total| (total / 4).min(128_000))
+        } else {
+            0
+        };
+        let video_options = video.bitrate.map_or_else(
+            || format!("preset=medium,crf={}", video.crf),
+            |total| {
+                let rate = total - audio_bitrate;
+                format!(
+                    "preset=medium,b={rate},minrate={rate},maxrate={rate},bufsize={rate},x264-params=filler=1"
+                )
+            },
+        );
+        let video_options = CString::new(video_options).unwrap();
+        for (name, value) in [
+            (c"vid", video_id.as_c_str()),
+            (c"video-rotate", c"no"),
+            (c"vf", &filter),
+            (c"of", c"mp4"),
+            (c"ofopts", c"movflags=+faststart"),
+            (c"ovc", c"libx264"),
+            (c"ovcopts", &video_options),
+        ] {
+            self.set_option(name, value)?;
+        }
+        if video.audio_track.is_some() {
+            self.set_option(c"oac", c"aac")?;
+            self.set_option(
+                c"oacopts",
+                &CString::new(format!("b={audio_bitrate}")).unwrap(),
+            )?;
+        }
+        Ok(())
+    }
+}
