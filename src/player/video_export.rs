@@ -108,6 +108,7 @@ pub(super) struct VideoExportWindow {
     job: Option<ExportJob>,
     percent: u8,
     message: Option<String>,
+    saved: Option<(PathBuf, u64)>,
 }
 
 impl Player {
@@ -242,6 +243,7 @@ impl Player {
             job: None,
             percent: 0,
             message: None,
+            saved: None,
         }
     }
 
@@ -314,11 +316,12 @@ impl VideoExportWindow {
             .map_err(|error| format!("无法启动导出 · {error}"))
         });
         self.editing = None;
+        self.saved = None;
+        self.percent = 0;
         match result {
             Ok(job) => {
                 self.job = Some(job);
                 self.message = None;
-                self.percent = 0;
                 cx.spawn_in(window, async move |view, cx| {
                     loop {
                         cx.background_executor()
@@ -339,19 +342,15 @@ impl VideoExportWindow {
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let job = self.job.as_mut().expect("running video export");
         if let Some(result) = job.poll() {
-            self.message = Some(match result {
+            self.message = match result {
                 Ok(Some(bytes)) => {
                     self.percent = 100;
-                    let size = if bytes < 10_000 {
-                        format!("{:.1} KB", bytes as f64 / 1000.0)
-                    } else {
-                        format!("{:.2} MB", bytes as f64 / 1_000_000.0)
-                    };
-                    format!("已保存 · {size} · {}", job.output.display())
+                    self.saved = Some((job.output.clone(), bytes));
+                    None
                 }
-                Ok(None) => "已取消导出".into(),
-                Err(error) => format!("导出失败 · {error}"),
-            });
+                Ok(None) => Some("已取消导出".into()),
+                Err(error) => Some(format!("导出失败 · {error}")),
+            };
             self.job = None;
             cx.notify();
             return false;
@@ -477,31 +476,42 @@ impl VideoExportWindow {
         })
     }
 
-    fn selector(
+    fn options(
         &self,
         id: &'static str,
         label: &str,
-        value: String,
+        selected: usize,
+        labels: impl IntoIterator<Item = impl Into<SharedString>>,
         cx: &mut Context<Self>,
-        change: impl Fn(&mut Settings, isize) + Copy + 'static,
+        change: impl Fn(&mut Settings, usize) + Copy + 'static,
     ) -> gpui::Div {
-        let arrow = |direction, icon, hint, cx: &mut Context<Self>| {
-            icon_button((id, u32::from(direction > 0)), icon, hint, self.enabled()).when(
-                self.enabled(),
-                |this| {
-                    this.on_click(cx.listener(move |view, _, _, cx| {
-                        view.editing = None;
-                        change(&mut view.settings, direction);
-                        view.message = None;
-                        cx.notify();
-                    }))
-                },
-            )
-        };
-        row(label)
-            .child(arrow(-1, Icon::Left, "上一档", cx))
-            .child(div().w(px(156.0)).text_center().child(value))
-            .child(arrow(1, Icon::Right, "下一档", cx))
+        row(label).items_start().child(
+            div()
+                .flex()
+                .flex_1()
+                .flex_wrap()
+                .min_w_0()
+                .gap_1()
+                .children(labels.into_iter().enumerate().map(|(index, text)| {
+                    let state = match (self.enabled(), selected == index) {
+                        (_, true) => ButtonState::Selected,
+                        (true, false) => ButtonState::Default,
+                        (false, false) => ButtonState::Disabled,
+                    };
+                    button((id, index), state)
+                        .h(px(32.0))
+                        .child(text.into())
+                        .when(self.enabled(), |this| {
+                            this.on_click(cx.listener(move |view, _, _, cx| {
+                                view.editing = None;
+                                change(&mut view.settings, index);
+                                view.message = None;
+                                cx.notify();
+                            }))
+                        })
+                        .when(!self.enabled(), |this| this.cursor_default())
+                })),
+        )
     }
 }
 
@@ -509,35 +519,27 @@ impl Render for VideoExportWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.settings;
         let video = self.video;
-        let resolution = match RESOLUTIONS.get(settings.resolution) {
-            Some(0) => "原始尺寸".into(),
-            Some(2160) => "4K".into(),
-            Some(edge) => format!("{edge}p"),
-            None => "自定义尺寸".into(),
-        };
+        let resolutions = RESOLUTIONS
+            .into_iter()
+            .map(|edge| match edge {
+                0 => "原始尺寸".into(),
+                2160 => "4K".into(),
+                edge => format!("{edge}p"),
+            })
+            .chain(std::iter::once("自定义".into()));
         let source_fps = if self.source_fps > 0.0 {
             format!(" · {:.2} FPS", self.source_fps)
         } else {
             String::new()
         };
-        let fps = FRAME_RATES[settings.frame_rate]
-            .map_or_else(|| "跟随源视频".into(), |fps| format!("{fps} FPS"));
+        let fps = FRAME_RATES
+            .map(|fps| fps.map_or_else(|| "跟随源视频".into(), |fps| format!("{fps} FPS")));
         let dimensions = settings.dimensions(video.size).ok();
         let (source_width, source_height) = video.size;
         let output = self.output();
         let can_start = self.enabled() && settings.apply(video).is_ok();
         let active = self.job.is_some();
         let cancelling = self.job.as_ref().is_some_and(ExportJob::cancelling);
-        let mode_hint = if settings.target_mode {
-            "切换到画质模式"
-        } else {
-            "设置目标文件大小"
-        };
-        let audio_hint = if settings.keep_audio {
-            "导出时静音"
-        } else {
-            "保留源音轨"
-        };
         div()
             .id("video-export-window")
             .track_focus(&self.focus)
@@ -574,31 +576,14 @@ impl Render for VideoExportWindow {
                         card()
                             .text_sm()
                             .gap_1()
-                            .child(
-                                self.selector(
-                                    "resolution",
-                                    "分辨率",
-                                    resolution,
-                                    cx,
-                                    |settings, direction| {
-                                        settings.resolution = cycle(
-                                            settings.resolution,
-                                            direction,
-                                            RESOLUTIONS.len() + 1,
-                                        );
-                                    },
-                                )
-                                .when_some(
-                                    dimensions,
-                                    |this, (width, height)| {
-                                        this.child(
-                                            div()
-                                                .text_color(rgb(MUTED))
-                                                .child(format!("{width} × {height}")),
-                                        )
-                                    },
-                                ),
-                            )
+                            .child(self.options(
+                                "resolution",
+                                "分辨率",
+                                settings.resolution,
+                                resolutions,
+                                cx,
+                                |settings, index| settings.resolution = index,
+                            ))
                             .when(settings.resolution == RESOLUTIONS.len(), |this| {
                                 this.child(
                                     row("")
@@ -618,15 +603,24 @@ impl Render for VideoExportWindow {
                                         .child(div().text_color(rgb(MUTED)).child("像素")),
                                 )
                             })
-                            .child(self.selector(
+                            .when_some(
+                                dimensions.filter(|_| settings.resolution < RESOLUTIONS.len()),
+                                |this, (width, height)| {
+                                    this.child(
+                                        div()
+                                            .pl(px(86.0))
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("{width} × {height}")),
+                                    )
+                                },
+                            )
+                            .child(self.options(
                                 "frame-rate",
                                 "帧率",
+                                settings.frame_rate,
                                 fps,
                                 cx,
-                                |settings, direction| {
-                                    settings.frame_rate =
-                                        cycle(settings.frame_rate, direction, FRAME_RATES.len());
-                                },
+                                |settings, index| settings.frame_rate = index,
                             ))
                             .child(row("编码").child("MP4 · H.264").child(
                                 div().text_color(rgb(MUTED)).child(if settings.keep_audio {
@@ -635,60 +629,25 @@ impl Render for VideoExportWindow {
                                     "无音轨"
                                 }),
                             ))
-                            .child(
-                                row("音轨")
-                                    .child(self.control_button(
-                                        "audio",
-                                        if settings.keep_audio {
-                                            Icon::Volume
-                                        } else {
-                                            Icon::Muted
-                                        },
-                                        audio_hint,
-                                        if self.enabled() && self.audio_label.is_some() {
-                                            ButtonState::selected(settings.keep_audio)
-                                        } else {
-                                            ButtonState::Disabled
-                                        },
-                                        cx,
-                                        |view, _, _| {
-                                            view.settings.keep_audio = !view.settings.keep_audio;
-                                            view.message = None;
-                                        },
-                                    ))
-                                    .child(div().min_w_0().truncate().child(
-                                        if settings.keep_audio {
-                                            self.audio_label.clone().unwrap_or_default()
-                                        } else if self.audio_label.is_some() {
-                                            "静音".into()
-                                        } else {
-                                            "无音轨".into()
-                                        },
-                                    )),
-                            )
-                            .child(
-                                row("体积模式")
-                                    .child(self.control_button(
-                                        "size-mode",
-                                        Icon::Settings,
-                                        mode_hint,
-                                        if self.enabled() {
-                                            ButtonState::selected(settings.target_mode)
-                                        } else {
-                                            ButtonState::Disabled
-                                        },
-                                        cx,
-                                        |view, _, _| {
-                                            view.settings.target_mode = !view.settings.target_mode;
-                                            view.message = None;
-                                        },
-                                    ))
-                                    .child(if settings.target_mode {
-                                        "目标大小"
-                                    } else {
-                                        "画质优先"
-                                    }),
-                            )
+                            .child(match &self.audio_label {
+                                Some(audio) => self.options(
+                                    "audio",
+                                    "音轨",
+                                    usize::from(!settings.keep_audio),
+                                    [audio.clone(), "静音".into()],
+                                    cx,
+                                    |settings, index| settings.keep_audio = index == 0,
+                                ),
+                                None => row("音轨").child("无音轨"),
+                            })
+                            .child(self.options(
+                                "size-mode",
+                                "体积模式",
+                                usize::from(settings.target_mode),
+                                ["画质优先", "目标大小"],
+                                cx,
+                                |settings, index| settings.target_mode = index == 1,
+                            ))
                             .when(settings.target_mode, |this| {
                                 this.child(
                                     row("目标大小")
@@ -702,15 +661,13 @@ impl Render for VideoExportWindow {
                                 )
                             })
                             .when(!settings.target_mode, |this| {
-                                this.child(self.selector(
+                                this.child(self.options(
                                     "quality",
                                     "画质",
-                                    QUALITIES[settings.quality].1.to_owned(),
+                                    settings.quality,
+                                    QUALITIES.map(|(_, label)| label),
                                     cx,
-                                    |settings, direction| {
-                                        settings.quality =
-                                            cycle(settings.quality, direction, QUALITIES.len())
-                                    },
+                                    |settings, index| settings.quality = index,
                                 ))
                             }),
                     ),
@@ -750,6 +707,13 @@ impl Render for VideoExportWindow {
                                 "正在取消导出…".into()
                             } else if active {
                                 format!("正在导出 · {}%", self.percent)
+                            } else if let Some((path, bytes)) = &self.saved {
+                                let size = if *bytes < 10_000 {
+                                    format!("{:.1} KB", *bytes as f64 / 1000.0)
+                                } else {
+                                    format!("{:.2} MB", *bytes as f64 / 1_000_000.0)
+                                };
+                                format!("已保存 · {size} · {}", path.display())
                             } else {
                                 self.message
                                     .clone()
@@ -757,6 +721,20 @@ impl Render for VideoExportWindow {
                                     .unwrap_or_default()
                             }),
                     )
+                    .when_some(self.saved.as_ref(), |this, (path, _)| {
+                        let file = path.clone();
+                        let location = path.clone();
+                        this.child(
+                            button("open-export", ButtonState::Selected)
+                                .child("打开文件")
+                                .on_click(move |_, _, cx| cx.open_with_system(&file)),
+                        )
+                        .child(
+                            button("reveal-export", ButtonState::Default)
+                                .child("打开所在文件夹")
+                                .on_click(move |_, _, cx| cx.reveal_path(&location)),
+                        )
+                    })
                     .when(active, |this| {
                         this.child(self.control_button(
                             "cancel",
@@ -790,10 +768,6 @@ impl Render for VideoExportWindow {
                 )
             })
     }
-}
-
-fn cycle(index: usize, direction: isize, count: usize) -> usize {
-    (index as isize + direction).rem_euclid(count as isize) as usize
 }
 
 fn card() -> gpui::Div {

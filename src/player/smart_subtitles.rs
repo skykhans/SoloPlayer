@@ -148,7 +148,7 @@ impl Player {
             || self.smart.loading.is_some()
             || !self.smart.stopped.is_empty()
             || self.drag == Some(Slider::Progress)
-            || self.seek_committed
+            || self.seek_target.is_some()
             || self.playback.ended
         {
             return;
@@ -298,7 +298,7 @@ impl Player {
     }
 
     pub(super) fn smart_caption(&self) -> Option<&str> {
-        if self.drag == Some(Slider::Progress) || self.seek_committed {
+        if self.drag == Some(Slider::Progress) || self.seek_target.is_some() {
             return None;
         }
         self.smart.text(self.playback.position)

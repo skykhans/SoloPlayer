@@ -1,15 +1,22 @@
-use gpui::{WeakEntity, WindowBounds, WindowKind, WindowOptions};
+use gpui::{Size, WeakEntity, WindowBounds, WindowKind, WindowOptions, rgba};
 
 use super::*;
 
 pub(super) struct MiniPlayer {
     player: WeakEntity<Player>,
     frame: Option<Arc<RenderImage>>,
+    dimensions: Size<Pixels>,
+    doubled: bool,
+    topmost: bool,
+    drag_origin: Option<Point<Pixels>>,
+    #[cfg(target_os = "macos")]
+    pointer_inside: bool,
 }
 
 impl Player {
     pub(super) fn close_mini(&mut self, cx: &mut Context<Self>) {
         if let Some(mini) = self.mini.take() {
+            self.show_main_window(true, cx);
             cx.defer(move |cx| {
                 let _ = mini.update(cx, |_, window, _| window.remove_window());
             });
@@ -17,19 +24,31 @@ impl Player {
         }
     }
 
+    fn show_main_window(&self, visible: bool, cx: &mut Context<Self>) {
+        let main = self.main_window;
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, _| {
+                tools::set_window_visible(window, visible)
+            });
+        });
+    }
+
     pub(super) fn picture_in_picture(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.mini.is_some() {
             self.close_mini(cx);
             return;
         }
-        if self.frame.is_none() || self.album_art || self.slide.is_some() {
+        let Some(frame) = self.frame.as_ref() else {
+            return;
+        };
+        if self.album_art || self.slide.is_some() {
             return;
         }
         let player = cx.entity();
         let display = window.display(cx);
         let display_id = display.as_ref().map(|display| display.id());
         let area = display.map_or_else(|| window.bounds(), |display| display.bounds());
-        let dimensions = size(px(360.0), px(238.0));
+        let dimensions = mini_size(frame, self.library.aspect_ratio, false);
         let bounds = Bounds::new(
             point(
                 (area.right() - dimensions.width - px(24.0)).max(area.left()),
@@ -56,6 +75,7 @@ impl Player {
                     window.on_window_should_close(cx, move |_, cx| {
                         let _ = owner.update(cx, |player, cx| {
                             player.mini = None;
+                            player.show_main_window(true, cx);
                             cx.notify();
                         });
                         true
@@ -65,22 +85,32 @@ impl Player {
                         MiniPlayer {
                             player: player.downgrade(),
                             frame: None,
+                            dimensions,
+                            doubled: false,
+                            topmost: true,
+                            drag_origin: None,
+                            #[cfg(target_os = "macos")]
+                            pointer_inside: false,
                         }
                     })
                 },
             );
             let mini = mini.map_err(|error| format!("无法打开画中画 · {error}"));
-            #[cfg(target_os = "windows")]
             let mini = mini.and_then(|mini| {
-                if let Ok(Err(error)) = mini.update(cx, |_, window, _| set_topmost(window)) {
+                if let Ok(Err(error)) =
+                    mini.update(cx, |_, window, _| tools::set_topmost(window, true))
+                {
                     let _ = mini.update(cx, |_, window, _| window.remove_window());
-                    return Err(error);
+                    return Err(format!("无法置顶画中画 · {error}"));
                 }
                 Ok(mini)
             });
             player.update(cx, |player, cx| {
                 match mini {
-                    Ok(mini) => player.mini = Some(mini),
+                    Ok(mini) => {
+                        player.mini = Some(mini);
+                        player.show_main_window(false, cx);
+                    }
                     Err(error) => player.notice = Some(error),
                 }
                 cx.notify();
@@ -91,7 +121,7 @@ impl Player {
 
 impl Render for MiniPlayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (frame, playback, caption, aspect_ratio) = self
+        let (frame, ready, caption, aspect_ratio) = self
             .player
             .read_with(cx, |player, _| {
                 (
@@ -100,7 +130,7 @@ impl Render for MiniPlayer {
                         .or(player.frame.as_ref())
                         .cloned()
                         .filter(|_| !player.album_art),
-                    player.playback,
+                    player.playback.ready,
                     player.smart_caption().map(str::to_owned),
                     player.library.aspect_ratio,
                 )
@@ -114,107 +144,166 @@ impl Render for MiniPlayer {
         if changed && let Some(old) = std::mem::replace(&mut self.frame, frame) {
             let _ = window.drop_image(old);
         }
-        let toggle = self.player.clone();
-        let close = self.player.clone();
-        let (icon, label) = if playback.ended {
-            (Icon::Replay, "重播")
-        } else if playback.paused || !playback.ready {
-            (Icon::Play, "播放")
-        } else {
-            (Icon::Pause, "暂停")
-        };
-        div()
+        if let Some(frame) = &self.frame {
+            let dimensions = mini_size(frame, aspect_ratio, self.doubled);
+            if self.dimensions != dimensions {
+                self.dimensions = dimensions;
+                tools::resize_window(window, cx, true, move |_| dimensions);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        let hovered = window.is_window_hovered();
+        #[cfg(target_os = "macos")]
+        let hovered = self.pointer_inside;
+        let content = div()
+            .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .overflow_hidden()
             .bg(rgb(STAGE))
             .text_color(rgb(TEXT))
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
+                    .id("mini-video")
+                    .absolute()
+                    .inset_0()
                     .when_some(self.frame.clone(), |this, frame| {
                         this.child(video_image(frame, aspect_ratio, false))
                     })
                     .when_some(caption.as_deref(), |this, text| {
                         this.child(smart_subtitles::caption(text, true))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(SURFACE))
-                    .child(
-                        icon_button(
-                            "mini-toggle",
-                            icon,
-                            label,
-                            ButtonState::primary(playback.ready),
-                        )
-                        .when(playback.ready, |this| {
-                            this.on_click(move |_, window, cx| {
-                                let _ = toggle.update(cx, |player, cx| {
-                                    if player.playback.ready {
-                                        player.toggle(window, cx);
-                                    }
-                                });
-                            })
+                    })
+                    .when(ready, |this| this.cursor_pointer())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|mini, event: &MouseDownEvent, _, _| {
+                            mini.drag_origin = Some(event.position);
                         }),
                     )
-                    .child(
-                        div()
-                            .id("mini-drag")
-                            .flex_1()
-                            .h(px(34.0))
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move()
-                            })
-                            .child(clock(playback.position)),
-                    )
-                    .child(
-                        icon_button("mini-close", Icon::Close, "关闭画中画", true).on_click(
-                            move |_, _, cx| {
-                                let _ = close.update(cx, |player, cx| player.close_mini(cx));
-                            },
-                        ),
-                    ),
+                    .on_mouse_move(cx.listener(|mini, event: &MouseMoveEvent, window, _| {
+                        if event.pressed_button == Some(MouseButton::Left)
+                            && let Some(origin) = mini.drag_origin
+                            && ((event.position.x - origin.x).abs() >= px(5.0)
+                                || (event.position.y - origin.y).abs() >= px(5.0))
+                        {
+                            mini.drag_origin = None;
+                            tools::start_window_drag(window);
+                        }
+                    }))
+                    .on_click(cx.listener(|mini, _, window, cx| {
+                        if mini.drag_origin.take().is_some() {
+                            let _ = mini.player.update(cx, |player, cx| {
+                                if player.playback.ready {
+                                    player.toggle(window, cx);
+                                }
+                            });
+                        }
+                    })),
             )
+            .when(hovered, |this| {
+                let icon_size = px(16.0);
+                this.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            button("mini-size", ButtonState::Default)
+                                .h(px(30.0))
+                                .w(px(32.0))
+                                .text_xs()
+                                .bg(rgba(0x181819c0))
+                                .occlude()
+                                .child(if self.doubled { "2×" } else { "1×" })
+                                .on_click(cx.listener(|mini, _, _, cx| {
+                                    mini.doubled = !mini.doubled;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            icon_button_with_size(
+                                "mini-topmost",
+                                Icon::Pin,
+                                if self.topmost {
+                                    "取消置顶"
+                                } else {
+                                    "画中画置顶"
+                                },
+                                ButtonState::selected(self.topmost),
+                                icon_size,
+                            )
+                            .h(px(30.0))
+                            .w(px(30.0))
+                            .when(!self.topmost, |this| this.bg(rgba(0x181819c0)))
+                            .occlude()
+                            .on_click(cx.listener(
+                                |mini, _, window, cx| match tools::set_topmost(
+                                    window,
+                                    !mini.topmost,
+                                ) {
+                                    Ok(()) => {
+                                        mini.topmost = !mini.topmost;
+                                        cx.notify();
+                                    }
+                                    Err(error) => {
+                                        let _ = mini.player.update(cx, |player, cx| {
+                                            player.notice =
+                                                Some(format!("无法切换画中画置顶 · {error}"));
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button_with_size(
+                                "mini-restore",
+                                Icon::RestoreWindow,
+                                "恢复主窗口",
+                                true,
+                                icon_size,
+                            )
+                            .h(px(30.0))
+                            .w(px(30.0))
+                            .bg(rgba(0x181819c0))
+                            .occlude()
+                            .on_click(cx.listener(Self::restore_main)),
+                        )
+                        .child(
+                            icon_button_with_size(
+                                "mini-close",
+                                Icon::Close,
+                                "关闭画中画",
+                                true,
+                                icon_size,
+                            )
+                            .h(px(30.0))
+                            .w(px(30.0))
+                            .bg(rgba(0x181819c0))
+                            .occlude()
+                            .on_click(cx.listener(Self::restore_main)),
+                        ),
+                )
+            });
+        #[cfg(target_os = "macos")]
+        let content = content.child(track_pointer(cx, |mini| &mut mini.pointer_inside));
+        content
     }
 }
 
-#[cfg(target_os = "windows")]
-fn set_topmost(window: &Window) -> Result<(), String> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-        },
-    };
-
-    let handle = HasWindowHandle::window_handle(window).map_err(|error| error.to_string())?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Err("无法取得画中画窗口".into());
-    };
-    unsafe {
-        SetWindowPos(
-            HWND(handle.hwnd.get() as *mut _),
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        )
+impl MiniPlayer {
+    fn restore_main(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.player.update(cx, |player, cx| player.close_mini(cx));
     }
-    .map_err(|error| format!("无法置顶画中画 · {error}"))
+}
+
+fn mini_size(frame: &RenderImage, aspect_ratio: AspectRatio, doubled: bool) -> Size<Pixels> {
+    let (width, height) = aspect_ratio.dimensions().unwrap_or_else(|| {
+        let dimensions = frame.size(0);
+        (dimensions.width.0, dimensions.height.0)
+    });
+    let longest_edge = if doubled { 720.0 } else { 360.0 };
+    let scale = longest_edge / width.max(height) as f32;
+    size(px(width as f32 * scale), px(height as f32 * scale))
 }

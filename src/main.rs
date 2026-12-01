@@ -20,7 +20,7 @@ use gpui::{
     px, size,
 };
 use player::{
-    ActualSize, Back, Forward, Fullscreen, Jump, LeaveFullscreen, Mute, Next, NextChapter, Open,
+    ActualSize, Back, Forward, Fullscreen, LeaveFullscreen, Mute, Next, NextChapter, Open,
     OpenLink, PictureInPicture, Player, Previous, PreviousChapter, RotateLeft, RotateRight,
     ShowSidebar, ShowSubtitles, Snapshot, Stop, Toggle, VolumeDown, VolumeUp,
 };
@@ -89,7 +89,6 @@ fn main() {
             KeyBinding::new("pageup", Previous, None),
             KeyBinding::new("pagedown", Next, None),
             KeyBinding::new("x", Stop, None),
-            KeyBinding::new("j", Jump, None),
             KeyBinding::new("c", Snapshot, None),
             KeyBinding::new("i", PictureInPicture, None),
             KeyBinding::new("z", ActualSize, None),
@@ -99,7 +98,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         {
             use gpui::{Menu, MenuItem};
-            use player::{ExportVideo, ExtractAudio, OpenAlbum, ResetRotation};
+            use player::{ExportVideo, ExtractAudio, OpenAlbum, ResetRotation, ToggleTopmost};
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![
@@ -124,7 +123,6 @@ fn main() {
                         MenuItem::action("停止", Stop),
                         MenuItem::action("上一项", Previous),
                         MenuItem::action("下一项", Next),
-                        MenuItem::action("跳转到时间…", Jump),
                     ],
                 },
                 Menu {
@@ -136,6 +134,7 @@ fn main() {
                         MenuItem::action("字幕", ShowSubtitles),
                         MenuItem::action("侧边栏", ShowSidebar),
                         MenuItem::action("全屏", Fullscreen),
+                        MenuItem::action("切换窗口置顶", ToggleTopmost),
                         MenuItem::action("原始尺寸或适应窗口", ActualSize),
                         MenuItem::action("画中画", PictureInPicture),
                         MenuItem::action("保存截图…", Snapshot),
@@ -155,7 +154,15 @@ fn main() {
             .ok()
             .and_then(|library| library.window_size)
             .unwrap_or((1040.0, 680.0));
-        let bounds = Bounds::centered(None, size(px(width.max(540.0)), px(height.max(360.0))), cx);
+        let min_size = size(px(player::MIN_WINDOW_WIDTH), px(player::MIN_WINDOW_HEIGHT));
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px(width).max(min_size.width),
+                px(height).max(min_size.height),
+            ),
+            cx,
+        );
         let player = cx
             .open_window(
                 WindowOptions {
@@ -164,7 +171,7 @@ fn main() {
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(540.0), px(360.0))),
+                    window_min_size: Some(min_size),
                     ..Default::default()
                 },
                 |window, cx| {

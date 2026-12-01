@@ -60,6 +60,7 @@ icons! {
     Muted => "M3 9v6h4l5 4V5L7 9Z M16 9l6 6m0-6-6 6",
     Fullscreen => "M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6",
     ExitFullscreen => "M3 9h6V3m6 0v6h6m0 6h-6v6m-6 0v-6H3",
+    RestoreWindow => "M8 6V3h13v13h-3M3 8h13v13H3z",
     RotateLeft => "M3 3v6h6 M3 9a9 9 0 0 1 10-5 M10 12h10v8H10Z",
     RotateRight => "M21 3v6h-6 M21 9a9 9 0 0 0-10-5 M4 12h10v8H4Z",
     ResetRotation => "M3 4v5h5 M3 9a8 8 0 0 1 13-4 M5 12h14a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z",
@@ -90,6 +91,7 @@ icons! {
     Settings => "M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-5 2v4",
     Clock => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l4 2",
     Close => "m6 6 12 12m0-12L6 18",
+    Pin => "M9 4h6m-5 0v6l-3 4v2h10v-2l-3-4V4m-2 12v5",
     PictureInPicture => "M3 6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M12 11h6v5h-6Z",
     ActualSize => "M3 6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M9 10h6v4H9Z",
 }

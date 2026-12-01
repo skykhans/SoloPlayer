@@ -36,7 +36,7 @@ impl Player {
     }
 
     fn cancel_torrent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_media(window);
+        self.reset_media(window, cx);
         cx.notify();
     }
 

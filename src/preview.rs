@@ -1,14 +1,17 @@
 use std::{
+    collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, Weak, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
+use tokio::sync::Notify;
+
 use crate::media::{Media, Mpv, VideoFrame};
 
-const PREVIEW_SETTLE: Duration = Duration::from_millis(75);
-const PREVIEW_SIZE: (f64, f64) = (640.0, 360.0);
+const PREVIEW_SIZE: (f64, f64) = (320.0, 180.0);
+const CACHE_SIZE: usize = 48;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct PreviewTime {
@@ -16,129 +19,116 @@ pub struct PreviewTime {
     pub rotation: i64,
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-struct PreviewRequest {
-    revision: u64,
-    time: Option<PreviewTime>,
+#[derive(Default)]
+struct PreviewState {
+    target: Option<PreviewTime>,
+    frames: VecDeque<(PreviewTime, Arc<VideoFrame>)>,
 }
 
 pub struct PreviewDecoder {
-    pending: Arc<Mutex<PreviewRequest>>,
+    state: Arc<Mutex<PreviewState>>,
     wake: mpsc::SyncSender<()>,
-    frame: Arc<Mutex<Option<(PreviewTime, VideoFrame)>>>,
 }
 
 impl PreviewDecoder {
-    pub fn start(engine: Arc<Mpv>, path: PathBuf) -> Self {
-        let pending = Arc::new(Mutex::new(PreviewRequest::default()));
-        let target = pending.clone();
+    pub fn start(engine: Arc<Mpv>, path: PathBuf, render_wakeup: Arc<Notify>) -> Self {
+        let state = Arc::new(Mutex::new(PreviewState::default()));
+        let shared = Arc::downgrade(&state);
         let (wake, requests) = mpsc::sync_channel(1);
-        let frame = Arc::new(Mutex::new(None));
-        let finished = frame.clone();
-        thread::spawn(move || {
-            let _ = decode_previews(engine, path, target, requests, finished);
-        });
-        Self {
-            pending,
-            wake,
-            frame,
-        }
+        thread::spawn(move || decode_previews(engine, path, shared, requests, render_wakeup));
+        Self { state, wake }
     }
 
     pub fn request(&self, time: Option<PreviewTime>) {
-        let mut pending = self.pending.lock().unwrap();
-        pending.revision += 1;
-        pending.time = time;
-        let _ = self.wake.try_send(());
+        let mut state = self.state.lock().unwrap();
+        state.target = time;
+        if time.is_some_and(|time| !state.frames.iter().any(|(cached, _)| *cached == time)) {
+            let _ = self.wake.try_send(());
+        }
     }
 
-    pub fn take_frame(&self) -> Option<(PreviewTime, VideoFrame)> {
-        self.frame.lock().unwrap().take()
+    pub fn frame(&self, time: PreviewTime) -> Option<Arc<VideoFrame>> {
+        let mut state = self.state.lock().unwrap();
+        let index = state
+            .frames
+            .iter()
+            .position(|(cached, _)| *cached == time)?;
+        let entry = state.frames.remove(index)?;
+        let frame = entry.1.clone();
+        state.frames.push_back(entry);
+        Some(frame)
     }
 }
 
 fn decode_previews(
     engine: Arc<Mpv>,
     path: PathBuf,
-    target: Arc<Mutex<PreviewRequest>>,
+    shared: Weak<Mutex<PreviewState>>,
     requests: mpsc::Receiver<()>,
-    finished: Arc<Mutex<Option<(PreviewTime, VideoFrame)>>>,
+    render_wakeup: Arc<Notify>,
 ) -> Result<(), String> {
     let mut media = Media::open_preview(engine, &path)?;
-    if !wait_for_seek(&mut media, 0, || true)? {
+    let (width, height) = PREVIEW_SIZE;
+    let active = || shared.strong_count() != 0;
+    if !wait_for_frame(&mut media, active, |media| media.restart_count > 0)? {
         return Ok(());
     }
-    let duration = media.number(c"duration");
-    let (width, height) = PREVIEW_SIZE;
     media.render_frame(width, height, true)?;
-    let mut request = PreviewRequest::default();
-    let mut refine = false;
-    loop {
-        let exact = if refine {
-            match requests.recv_timeout(PREVIEW_SETTLE) {
-                Ok(()) => false,
-                Err(mpsc::RecvTimeoutError::Timeout) => true,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else if requests.recv().is_ok() {
-            false
-        } else {
+    while requests.recv().is_ok() {
+        // Request only the most recent uncached position after mouse movement.
+        thread::sleep(Duration::from_millis(32));
+        let Some(state) = shared.upgrade() else {
             break;
         };
-        let next = *target.lock().unwrap();
-        let exact = exact && next == request;
-        if !exact && next == request {
-            continue;
-        }
-        request = next;
-        refine = false;
-        let Some(time) = request.time else {
+        let target = {
+            let state = state.lock().unwrap();
+            state
+                .target
+                .filter(|time| !state.frames.iter().any(|(cached, _)| cached == time))
+        };
+        drop(state);
+        let Some(time) = target else {
             continue;
         };
         let rotation = time.rotation - media.rotation_offset();
         if rotation != 0 {
             media.rotate(Some(rotation))?;
         }
-        let restart = media.restart_count;
-        let seconds = time.seconds.min((duration - 0.001).max(0.0));
-        if exact {
-            media.seek(seconds)?;
-        } else {
-            media.preview_seek(seconds)?;
-        }
-        let active = || {
-            let next = *target.lock().unwrap();
-            next.time.is_some_and(|next| next.rotation == time.rotation)
-                && (!exact || next == request)
-        };
-        if wait_for_seek(&mut media, restart, active)? {
-            let position = media.number(c"time-pos");
-            refine = !exact && (position - seconds).abs() > 0.05;
-            if active()
-                && let Some(frame) = media.render_frame(width, height, true)?
-            {
-                let actual = PreviewTime {
-                    seconds: position,
-                    rotation: time.rotation,
-                };
-                *finished.lock().unwrap() = Some((actual, frame));
+        let duration = media.playback().duration;
+        media.commit_seek(time.seconds.min((duration - 0.001).max(0.0)))?;
+        let mut result = None;
+        if wait_for_frame(&mut media, active, |media| {
+            result = media.take_seek_result();
+            result.is_some()
+        })? && result.is_some_and(|result| result.is_ok())
+            && let Some(frame) = media.render_frame(width, height, true)?
+            && let Some(state) = shared.upgrade()
+        {
+            let mut state = state.lock().unwrap();
+            if state.frames.len() == CACHE_SIZE {
+                state.frames.pop_front();
+            }
+            state.frames.push_back((time, Arc::new(frame)));
+            if state.target == Some(time) {
+                render_wakeup.notify_one();
             }
         }
     }
     Ok(())
 }
 
-fn wait_for_seek(
+fn wait_for_frame(
     media: &mut Media,
-    restart: u64,
     active: impl Fn() -> bool,
+    mut ready: impl FnMut(&mut Media) -> bool,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     while active() && Instant::now() < deadline {
-        media.poll_events(0.004)?;
-        if media.restart_count != restart && !media.seeking() {
+        media.poll_events(0.01)?;
+        if ready(media) {
             return Ok(true);
         }
+        media.skip_pending_frame()?;
     }
     Ok(false)
 }

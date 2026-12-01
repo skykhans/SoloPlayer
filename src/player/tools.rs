@@ -1,13 +1,68 @@
 use std::{ffi::CStr, path::Path};
 
-use gpui::KeyDownEvent;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::*;
-use crate::player::sidebar::panel_button;
 
 impl Player {
+    pub(super) fn toggle_actual_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.actual_size {
+            self.leave_actual_size(window, cx);
+        } else {
+            let Some(frame) = self
+                .frame
+                .as_ref()
+                .filter(|_| self.playback.video && !self.album_art)
+            else {
+                return;
+            };
+            self.actual_size = true;
+            if !window.is_fullscreen() && !window.is_maximized() {
+                let viewport = window.viewport_size();
+                let stage = self.stage_size.get();
+                let dimensions = self.media.as_ref().and_then(Media::video_size).map_or_else(
+                    || frame.size(0).map(|edge| px(u32::from(edge) as f32)),
+                    |(width, height)| size(px(width as f32), px(height as f32)),
+                );
+                let extra = size(
+                    viewport.width - stage.width,
+                    viewport.height - stage.height + px(TOOLBAR_HEIGHT),
+                );
+                self.previous_viewport = Some(viewport);
+                resize_window(window, cx, false, move |available| {
+                    let scale = ((available.width - extra.width) / dimensions.width)
+                        .min((available.height - extra.height) / dimensions.height)
+                        .clamp(0.0, 1.0);
+                    size(
+                        (dimensions.width * scale + extra.width).max(px(MIN_WINDOW_WIDTH)),
+                        (dimensions.height * scale + extra.height).max(px(MIN_WINDOW_HEIGHT)),
+                    )
+                });
+            }
+            self.redraw = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn leave_actual_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.actual_size) {
+            if let Some(previous) = self.previous_viewport.take()
+                && !window.is_fullscreen()
+                && !window.is_maximized()
+            {
+                resize_window(window, cx, false, move |available| {
+                    size(
+                        previous.width.min(available.width),
+                        previous.height.min(available.height),
+                    )
+                });
+            }
+            self.redraw = true;
+        }
+    }
+
     pub(super) fn step_chapter(&mut self, direction: i32, cx: &mut Context<Self>) {
-        let position = self.playback.position;
+        let position = self.timeline_position();
         let chapter = if direction > 0 {
             self.chapters
                 .iter()
@@ -52,12 +107,24 @@ impl Player {
             .map(Path::to_owned)
             .unwrap_or_else(std::env::temp_dir);
         let target = cx.prompt_for_new_path(&directory, Some("Solo Player.png"));
+        let generation = self.media_generation;
+        let video = self.media.is_some() && !self.album_art;
         cx.spawn_in(window, async move |view, cx| {
             let Ok(Ok(Some(mut path))) = target.await else {
                 return;
             };
             path.set_extension("png");
             let name = path.display().to_string();
+            if video {
+                let _ = view.update_in(cx, |player, _, cx| {
+                    if player.media_generation == generation
+                        && let Some(media) = &player.media
+                    {
+                        player.report_snapshot(name, media.snapshot(&path), cx);
+                    }
+                });
+                return;
+            }
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -76,139 +143,345 @@ impl Player {
                 })
                 .await;
             let _ = view.update_in(cx, |player, _, cx| {
-                player.notice = Some(match result {
-                    Ok(()) => format!("已保存截图 · {name}"),
-                    Err(error) => format!("无法保存截图 · {error}"),
-                });
-                cx.notify();
+                player.report_snapshot(name, result.map_err(|error| error.to_string()), cx);
             });
         })
         .detach();
     }
 
-    pub(super) fn jump_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(input) = self.jump_input.as_mut() else {
-            return;
+    fn report_snapshot(
+        &mut self,
+        name: String,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match result {
+            Ok(()) => format!("已保存截图 · {name}"),
+            Err(error) => format!("无法保存截图 · {error}"),
         };
-        match event.keystroke.key.as_str() {
-            "enter" => self.confirm_jump(cx),
-            "backspace" => {
-                input.pop();
-                self.notice = None;
-                cx.notify();
-            }
-            _ => {
-                if let Some(text) = &event.keystroke.key_char
-                    && input.len() < 16
-                    && text.chars().all(|character| {
-                        character.is_ascii_digit() || matches!(character, ':' | '.')
-                    })
-                {
-                    input.push_str(text);
-                    self.notice = None;
-                    cx.notify();
+        self.snapshot_notice = Some((text, Instant::now() + Duration::from_secs(3)));
+        cx.notify();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn native_window(window: &Window) -> Result<windows::Win32::Foundation::HWND, String> {
+    let handle = HasWindowHandle::window_handle(window).map_err(|error| error.to_string())?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        unreachable!("Windows window handle");
+    };
+    Ok(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn native_window(window: &Window) -> Result<*mut objc::runtime::Object, String> {
+    use objc::{msg_send, sel, sel_impl};
+
+    let handle = HasWindowHandle::window_handle(window).map_err(|error| error.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        unreachable!("AppKit window handle");
+    };
+    let view = handle.ns_view.as_ptr().cast::<objc::runtime::Object>();
+    Ok(unsafe { msg_send![view, window] })
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn set_topmost(window: &Window, topmost: bool) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    let order = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        SetWindowPos(
+            native_window(window)?,
+            Some(order),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )
+    }
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub(super) fn set_topmost(window: &Window, topmost: bool) -> Result<(), String> {
+    use objc::{msg_send, sel, sel_impl};
+
+    let window = native_window(window)?;
+    // NSFloatingWindowLevel and NSNormalWindowLevel.
+    let level: isize = if topmost { 3 } else { 0 };
+    let _: () = unsafe { msg_send![window, setLevel: level] };
+    Ok(())
+}
+
+pub(super) fn toggle_maximized(window: &Window) {
+    #[cfg(target_os = "windows")]
+    if window.is_maximized() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+
+        if let Ok(window) = native_window(window) {
+            let _ = unsafe { ShowWindowAsync(window, SW_RESTORE) };
+        }
+        return;
+    }
+    window.zoom_window();
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn set_window_visible(window: &Window, visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+
+    if let Ok(hwnd) = native_window(window) {
+        let _ = unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE }) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub(super) fn set_window_visible(window: &Window, visible: bool) {
+    use objc::{msg_send, sel, sel_impl};
+
+    if let Ok(window) = native_window(window) {
+        let sender: *mut objc::runtime::Object = std::ptr::null_mut();
+        if visible {
+            let _: () = unsafe { msg_send![window, makeKeyAndOrderFront: sender] };
+        } else {
+            let _: () = unsafe { msg_send![window, orderOut: sender] };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn double_click_interval() -> Duration {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+
+    Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub(super) fn double_click_interval() -> Duration {
+    use objc::{class, msg_send, sel, sel_impl};
+
+    let seconds: f64 = unsafe { msg_send![class!(NSEvent), doubleClickInterval] };
+    Duration::from_secs_f64(seconds)
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn restore_for_drag(window: &Window, anchor: f32, cx: &gpui::App) {
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        UI::WindowsAndMessaging::{
+            GetCursorPos, GetWindowRect, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos, ShowWindow,
+        },
+    };
+
+    let Ok(hwnd) = native_window(window) else {
+        return;
+    };
+    let title_offset = (16.0 * window.scale_factor()).round() as i32;
+    cx.foreground_executor()
+        .spawn(async move {
+            let mut cursor = POINT::default();
+            let mut restored = RECT::default();
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut restored).is_ok() {
+                    let offset = ((restored.right - restored.left) as f32 * anchor).round() as i32;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        cursor.x - offset,
+                        cursor.y - title_offset,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                    begin_window_move(hwnd);
                 }
             }
-        }
-    }
+        })
+        .detach();
+}
 
-    fn confirm_jump(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.jump_input.as_deref() else {
-            return;
-        };
-        match parse_time(input) {
-            Some(seconds) if seconds <= self.playback.duration => {
-                self.jump_input = None;
-                self.notice = None;
-                self.seek(seconds, cx);
-            }
-            _ => {
-                self.notice = Some(format!(
-                    "请输入 00:00 到 {} 之间的时间",
-                    clock(self.playback.duration)
-                ));
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn jump_bar(&self, input: &str, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_5()
-            .py_1()
-            .text_sm()
-            .child("跳转到时间")
-            .child(
-                div()
-                    .min_w(px(130.0))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(ACCENT))
-                    .when(input.is_empty(), |this| this.text_color(rgb(MUTED)))
-                    .child(if input.is_empty() {
-                        "时:分:秒".to_owned()
-                    } else {
-                        format!("{input}▏")
-                    }),
-            )
-            .child(panel_button(
-                "jump-confirm",
-                Icon::Forward,
-                "跳转 · Enter",
-                true,
-                cx,
-                |player, _, cx| player.confirm_jump(cx),
-            ))
-            .child(panel_button(
-                "jump-cancel",
-                Icon::Close,
-                "取消 · Esc",
-                true,
-                cx,
-                |player, _, cx| {
-                    player.jump_input = None;
-                    player.notice = None;
-                    cx.notify();
-                },
-            ))
+#[cfg(target_os = "windows")]
+pub(super) fn start_window_drag(window: &Window) {
+    if let Ok(hwnd) = native_window(window) {
+        begin_window_move(hwnd);
     }
 }
 
-fn parse_time(input: &str) -> Option<f64> {
-    let mut parts = input.rsplit(':');
-    let seconds: f64 = parts.next()?.parse().ok()?;
-    let (minutes, hours) = match parts.next() {
-        None => (0, 0),
-        Some(minutes) if seconds < 60.0 => {
-            let minutes: u32 = minutes.parse().ok()?;
-            match parts.next() {
-                None => (minutes, 0),
-                Some(hours) if minutes < 60 => (minutes, hours.parse::<u32>().ok()?),
-                _ => return None,
-            }
-        }
-        _ => return None,
+#[cfg(target_os = "windows")]
+fn begin_window_move(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::{
+            Input::KeyboardAndMouse::ReleaseCapture,
+            WindowsAndMessaging::{HTCAPTION, PostMessageW, SC_MOVE, WM_SYSCOMMAND},
+        },
     };
-    (parts.next().is_none() && seconds.is_finite() && seconds >= 0.0)
-        .then_some(f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds)
+
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM((SC_MOVE | HTCAPTION) as usize),
+            LPARAM(0),
+        );
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_time;
+#[cfg(target_os = "windows")]
+pub(super) fn resize_window(
+    window: &Window,
+    cx: &gpui::App,
+    keep_bottom_right: bool,
+    content_size: impl FnOnce(gpui::Size<Pixels>) -> gpui::Size<Pixels> + 'static,
+) {
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
+        UI::WindowsAndMessaging::{
+            GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        },
+    };
 
-    #[test]
-    fn parses_seconds_and_clock() {
-        assert_eq!(parse_time("62.5"), Some(62.5));
-        assert_eq!(parse_time("2:03"), Some(123.0));
-        assert_eq!(parse_time("1:02:03.5"), Some(3723.5));
-        for value in ["", "1:60", "1:60:00", "1:2:3:4", "NaN", "-1"] {
-            assert_eq!(parse_time(value), None);
+    let Ok(hwnd) = native_window(window) else {
+        return;
+    };
+    let scale = window.scale_factor();
+    cx.foreground_executor()
+        .spawn(async move {
+            let mut bounds = RECT::default();
+            let mut client = RECT::default();
+            let mut monitor = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                let display = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if GetWindowRect(hwnd, &mut bounds).is_ok()
+                    && GetClientRect(hwnd, &mut client).is_ok()
+                    && GetMonitorInfoW(display, &mut monitor).as_bool()
+                {
+                    let work = monitor.rcWork;
+                    let border_width = bounds.right - bounds.left - client.right;
+                    let border_height = bounds.bottom - bounds.top - client.bottom;
+                    let dimensions = content_size(size(
+                        px((work.right - work.left - border_width) as f32 / scale),
+                        px((work.bottom - work.top - border_height) as f32 / scale),
+                    ));
+                    let width = (f32::from(dimensions.width) * scale).round() as i32 + border_width;
+                    let height =
+                        (f32::from(dimensions.height) * scale).round() as i32 + border_height;
+                    let (x, y) = if keep_bottom_right {
+                        (bounds.right - width, bounds.bottom - height)
+                    } else {
+                        (
+                            (bounds.left + bounds.right - width) / 2,
+                            (bounds.top + bounds.bottom - height) / 2,
+                        )
+                    };
+                    let x = x.min(work.right - width).max(work.left);
+                    let y = y.min(work.bottom - height).max(work.top);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        })
+        .detach();
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated, unexpected_cfgs)]
+pub(super) fn resize_window(
+    window: &Window,
+    cx: &gpui::App,
+    keep_bottom_right: bool,
+    content_size: impl FnOnce(gpui::Size<Pixels>) -> gpui::Size<Pixels> + 'static,
+) {
+    use cocoa::{
+        appkit::{NSScreen, NSWindow},
+        base::{YES, id},
+        foundation::{NSPoint, NSRect, NSSize},
+    };
+    use objc::{msg_send, rc::StrongPtr, sel, sel_impl};
+
+    let Ok(window) = native_window(window) else {
+        return;
+    };
+    let window = unsafe { StrongPtr::retain(window) };
+    cx.foreground_executor()
+        .spawn(async move {
+            let window: id = *window;
+            unsafe {
+                let frame = window.frame();
+                let screen: id = msg_send![window, screen];
+                let work: NSRect = screen.visibleFrame();
+                let content: NSRect = msg_send![window, contentRectForFrameRect: frame];
+                let border_width = frame.size.width - content.size.width;
+                let border_height = frame.size.height - content.size.height;
+                let dimensions = content_size(size(
+                    px((work.size.width - border_width) as f32),
+                    px((work.size.height - border_height) as f32),
+                ));
+                let width = f64::from(f32::from(dimensions.width)) + border_width;
+                let height = f64::from(f32::from(dimensions.height)) + border_height;
+                let (x, y) = if keep_bottom_right {
+                    (frame.origin.x + frame.size.width - width, frame.origin.y)
+                } else {
+                    (
+                        frame.origin.x + (frame.size.width - width) / 2.0,
+                        frame.origin.y + (frame.size.height - height) / 2.0,
+                    )
+                };
+                window.setFrame_display_(
+                    NSRect::new(
+                        NSPoint::new(
+                            x.min(work.origin.x + work.size.width - width)
+                                .max(work.origin.x),
+                            y.min(work.origin.y + work.size.height - height)
+                                .max(work.origin.y),
+                        ),
+                        NSSize::new(width, height),
+                    ),
+                    YES,
+                );
+            }
+        })
+        .detach();
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub(super) fn start_window_drag(window: &Window) {
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+
+    if let Ok(window) = native_window(window) {
+        unsafe {
+            let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            let event: *mut Object = msg_send![app, currentEvent];
+            let _: () = msg_send![window, performWindowDragWithEvent: event];
         }
     }
 }

@@ -32,6 +32,7 @@ const EVENT_COMMAND_REPLY: c_int = 5;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
 const EVENT_PLAYBACK_RESTART: c_int = 21;
+const EVENT_PROPERTY_CHANGE: c_int = 22;
 const END_FILE_EOF: c_int = 0;
 const END_FILE_ERROR: c_int = 4;
 const ADD_SUBTITLE: u64 = 1;
@@ -42,6 +43,13 @@ struct Event {
     id: c_int,
     error: c_int,
     reply_userdata: u64,
+    data: *const c_void,
+}
+
+#[repr(C)]
+struct EventProperty {
+    name: *const c_char,
+    format: c_int,
     data: *const c_void,
 }
 
@@ -114,6 +122,7 @@ mpv_api! {
     mpv_set_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *const c_void) -> c_int,
     mpv_set_property_async: unsafe extern "C" fn(Handle, u64, *const c_char, c_int, *const c_void) -> c_int,
     mpv_set_property_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
+    mpv_observe_property: unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int,
     mpv_free: unsafe extern "C" fn(*mut c_void),
     mpv_wait_event: unsafe extern "C" fn(Handle, f64) -> *const Event,
     mpv_render_context_create: unsafe extern "C" fn(*mut RenderContext, Handle, *mut RenderParam) -> c_int,
@@ -145,6 +154,7 @@ pub struct Playback {
     pub seekable: bool,
 }
 
+#[derive(Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
@@ -178,7 +188,8 @@ pub struct Media {
     handle: NonNull<c_void>,
     render: Option<NonNull<c_void>>,
     render_wakeup: Option<Arc<Notify>>,
-    ready: bool,
+    playback: Playback,
+    seeking: bool,
     pub restart_count: u64,
     source_rotation: Option<i64>,
     rotation_offset: i64,
@@ -284,6 +295,20 @@ impl Media {
             )?;
         }
         media.initialize()?;
+        for (name, format) in [
+            (c"time-pos", FORMAT_DOUBLE),
+            (c"duration", FORMAT_DOUBLE),
+            (c"pause", FORMAT_FLAG),
+            (c"eof-reached", FORMAT_FLAG),
+            (c"dwidth", FORMAT_INT64),
+            (c"paused-for-cache", FORMAT_FLAG),
+            (c"seekable", FORMAT_FLAG),
+            (c"seeking", FORMAT_FLAG),
+        ] {
+            media.api.check(unsafe {
+                (media.api.mpv_observe_property)(media.handle.as_ptr(), 0, name.as_ptr(), format)
+            })?;
+        }
 
         let mut render = ptr::null_mut();
         let mut params = [RenderParam::string(1, c"sw"), RenderParam::end()];
@@ -312,7 +337,8 @@ impl Media {
             handle,
             render: None,
             render_wakeup: None,
-            ready: false,
+            playback: Playback::default(),
+            seeking: false,
             restart_count: 0,
             source_rotation: None,
             rotation_offset: 0,
@@ -359,8 +385,35 @@ impl Media {
         loop {
             match event.id {
                 EVENT_NONE => break,
-                EVENT_FILE_LOADED => self.ready = true,
+                EVENT_FILE_LOADED => self.playback.ready = true,
                 EVENT_PLAYBACK_RESTART => self.restart_count += 1,
+                EVENT_PROPERTY_CHANGE => {
+                    // mpv owns the name and value until the next wait on this handle.
+                    let property = unsafe { &*event.data.cast::<EventProperty>() };
+                    let name = unsafe { CStr::from_ptr(property.name) };
+                    let flag = || {
+                        property.format == FORMAT_FLAG
+                            && unsafe { *property.data.cast::<c_int>() } == 1
+                    };
+                    let number = || {
+                        if property.format == FORMAT_DOUBLE {
+                            unsafe { *property.data.cast::<f64>() }
+                        } else {
+                            0.0
+                        }
+                    };
+                    match name.to_bytes() {
+                        b"time-pos" => self.playback.position = number(),
+                        b"duration" => self.playback.duration = number(),
+                        b"pause" => self.playback.paused = flag(),
+                        b"eof-reached" => self.playback.ended = flag(),
+                        b"dwidth" => self.playback.video = property.format == FORMAT_INT64,
+                        b"paused-for-cache" => self.playback.buffering = flag(),
+                        b"seekable" => self.playback.seekable = flag(),
+                        b"seeking" => self.seeking = flag(),
+                        _ => {}
+                    }
+                }
                 EVENT_COMMAND_REPLY if event.reply_userdata == ADD_SUBTITLE => {
                     self.subtitle_result = Some(self.api.check(event.error));
                 }
@@ -378,41 +431,29 @@ impl Media {
     }
 
     pub fn playback(&self) -> Playback {
-        if !self.ready {
-            return Playback::default();
-        }
-        Playback {
-            ready: true,
-            position: self.property(c"time-pos", FORMAT_DOUBLE).unwrap_or(0.0),
-            duration: self.property(c"duration", FORMAT_DOUBLE).unwrap_or(0.0),
-            paused: self.property::<c_int>(c"pause", FORMAT_FLAG) == Some(1),
-            ended: self.property::<c_int>(c"eof-reached", FORMAT_FLAG) == Some(1),
-            video: self.property::<i64>(c"dwidth", FORMAT_INT64).is_some(),
-            buffering: self.property::<c_int>(c"paused-for-cache", FORMAT_FLAG) == Some(1),
-            seekable: self.property::<c_int>(c"seekable", FORMAT_FLAG) == Some(1),
-        }
+        self.playback
     }
 
-    pub fn toggle(&self, playback: Playback) -> Result<()> {
-        if playback.ended {
-            self.seek(0.0)?;
-        }
-        let pause = !(playback.ended || playback.paused);
-        self.set_property(c"pause", FORMAT_FLAG, c_int::from(pause))
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        self.api.check(unsafe {
+            (self.api.mpv_set_property_async)(
+                self.handle.as_ptr(),
+                0,
+                c"pause".as_ptr(),
+                FORMAT_FLAG,
+                ptr::from_ref(&c_int::from(paused)).cast(),
+            )
+        })
     }
 
-    pub fn seek(&self, position: f64) -> Result<()> {
-        let target = CString::new(position.to_string()).expect("numeric time");
+    pub fn snapshot(&self, path: &Path) -> Result<()> {
+        let path = CString::new(Self::file_location(path)?).map_err(|error| error.to_string())?;
         self.command([
-            c"seek".as_ptr(),
-            target.as_ptr(),
-            c"absolute+exact".as_ptr(),
+            c"screenshot-to-file".as_ptr(),
+            path.as_ptr(),
+            c"subtitles".as_ptr(),
             ptr::null(),
         ])
-    }
-
-    pub fn preview_seek(&self, position: f64) -> Result<()> {
-        self.seek_async(position, c"absolute+keyframes", 0)
     }
 
     pub fn commit_seek(&mut self, position: f64) -> Result<()> {
@@ -433,28 +474,11 @@ impl Media {
 
     pub fn take_seek_result(&mut self) -> Option<Result<()>> {
         if self.seek_result.as_ref()?.is_err()
-            || (self.restart_count != self.seek_restart && !self.seeking())
+            || (self.restart_count != self.seek_restart && !self.seeking)
         {
             return self.seek_result.take();
         }
         None
-    }
-
-    fn seek_async(&self, position: f64, mode: &CStr, request: u64) -> Result<()> {
-        let target = CString::new(position.to_string()).expect("numeric time");
-        let args = [
-            c"seek".as_ptr(),
-            target.as_ptr(),
-            mode.as_ptr(),
-            ptr::null(),
-        ];
-        self.api.check(unsafe {
-            (self.api.mpv_command_async)(self.handle.as_ptr(), request, args.as_ptr())
-        })
-    }
-
-    pub fn seeking(&self) -> bool {
-        self.property::<c_int>(c"seeking", FORMAT_FLAG) == Some(1)
     }
 
     pub fn set_volume(&self, volume: f64) -> Result<()> {
@@ -667,6 +691,24 @@ impl Media {
             );
         }
         self.render_wakeup = Some(wakeup);
+    }
+
+    pub fn skip_pending_frame(&self) -> Result<()> {
+        let render = self.render.expect("libmpv render context").as_ptr();
+        if unsafe { (self.api.mpv_render_context_update)(render) } & RENDER_UPDATE_FRAME != 0 {
+            // Keep the video output moving while a seek is still in flight.
+            let block_for_target_time: c_int = 0;
+            let skip_rendering: c_int = 1;
+            let mut params = [
+                RenderParam::from_ref(12, &block_for_target_time),
+                RenderParam::from_ref(13, &skip_rendering),
+                RenderParam::end(),
+            ];
+            self.api.check(unsafe {
+                (self.api.mpv_render_context_render)(render, params.as_mut_ptr())
+            })?;
+        }
+        Ok(())
     }
 
     pub fn render_frame(

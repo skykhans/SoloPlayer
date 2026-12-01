@@ -435,12 +435,10 @@ impl Player {
                             )
                             .child(label)
                             .on_click(cx.listener(
-                                move |player, _, _, cx| {
+                                move |player, _, window, cx| {
                                     player.library.aspect_ratio = ratio;
-                                    if player.slide.is_none()
-                                        && std::mem::take(&mut player.actual_size)
-                                    {
-                                        player.redraw = true;
+                                    if player.slide.is_none() {
+                                        player.leave_actual_size(window, cx);
                                     }
                                     player.save_library();
                                     cx.notify();

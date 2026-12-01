@@ -5639,6 +5639,7 @@ dependencies = [
 name = "solo-player"
 version = "0.1.0"
 dependencies = [
+ "cocoa",
  "embed-resource",
  "gpui",
  "image",
@@ -5646,6 +5647,7 @@ dependencies = [
  "librqbit",
  "librqbit-dualstack-sockets",
  "md4",
+ "objc",
  "percent-encoding",
  "rand 0.9.5",
  "raw-window-handle",

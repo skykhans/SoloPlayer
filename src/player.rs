@@ -9,8 +9,9 @@ use std::{
 use gpui::{
     Action, Bounds, Context, DevicePixels, DispatchPhase, ElementId, ExternalPaths, FocusHandle,
     FontWeight, FutureExt, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, SharedString, Window,
-    actions, canvas, deferred, div, fill, http_client::Url, img, point, prelude::*, px, rgb, size,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, SharedString, Size,
+    Window, actions, canvas, deferred, div, fill, http_client::Url, img, point, prelude::*, px,
+    rgb, size,
 };
 use image::{Frame, RgbaImage};
 use tokio::sync::Notify;
@@ -61,7 +62,7 @@ actions!(
         Previous,
         Next,
         Stop,
-        Jump,
+        ToggleTopmost,
         Snapshot,
         ExtractAudio,
         ExportVideo,
@@ -92,6 +93,8 @@ const LINK_HINT: &str = if cfg!(target_os = "macos") {
 const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const PREVIEW_WIDTH: f32 = 192.0;
 const TOOLBAR_HEIGHT: f32 = 50.0;
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 540.0;
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 360.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slider {
@@ -136,8 +139,7 @@ pub struct Player {
     speed_open: bool,
     seek_preview: Option<f64>,
     drag: Option<Slider>,
-    drag_seek: Option<(Instant, f64)>,
-    seek_committed: bool,
+    seek_target: Option<f64>,
     render_wakeup: Arc<Notify>,
     hover: Option<(f64, Pixels)>,
     previews: Option<PreviewDecoder>,
@@ -153,7 +155,9 @@ pub struct Player {
     sidebar_open: bool,
     #[cfg(target_os = "macos")]
     pointer_inside: bool,
-    toolbar_visible: bool,
+    #[cfg(target_os = "windows")]
+    toolbar_drag: Option<Point<Pixels>>,
+    fullscreen_controls_until: Option<Instant>,
     links: Option<gpui::Entity<links::LinkInput>>,
     page: Page,
     library: Library,
@@ -169,10 +173,15 @@ pub struct Player {
     chapters: Vec<Chapter>,
     metadata: Metadata,
     album_art: bool,
-    jump_input: Option<String>,
+    stage_click: Option<gpui::Task<()>>,
+    topmost: bool,
     notice: Option<String>,
+    snapshot_notice: Option<(String, Instant)>,
+    main_window: gpui::AnyWindowHandle,
     mini: Option<gpui::WindowHandle<mini::MiniPlayer>>,
     actual_size: bool,
+    previous_viewport: Option<Size<Pixels>>,
+    stage_size: Rc<Cell<Size<Pixels>>>,
     redraw: bool,
 }
 
@@ -222,8 +231,7 @@ impl Player {
             speed_open: false,
             seek_preview: None,
             drag: None,
-            drag_seek: None,
-            seek_committed: false,
+            seek_target: None,
             render_wakeup: Arc::new(Notify::new()),
             hover: None,
             previews: None,
@@ -242,7 +250,9 @@ impl Player {
             sidebar_open: false,
             #[cfg(target_os = "macos")]
             pointer_inside: false,
-            toolbar_visible: false,
+            #[cfg(target_os = "windows")]
+            toolbar_drag: None,
+            fullscreen_controls_until: None,
             links: None,
             page: Page::Queue,
             saved_library,
@@ -258,10 +268,15 @@ impl Player {
             chapters: Vec::new(),
             metadata: Metadata::default(),
             album_art: false,
-            jump_input: None,
+            stage_click: None,
+            topmost: false,
             notice: None,
+            snapshot_notice: None,
+            main_window: window.window_handle(),
             mini: None,
             actual_size: false,
+            previous_viewport: None,
+            stage_size: Rc::new(Cell::new(Size::default())),
             redraw: false,
         };
         if !paths.is_empty() {
@@ -289,8 +304,14 @@ impl Player {
             });
             true
         });
-        cx.observe_window_bounds(window, |player, window, _| player.capture_window(window))
-            .detach();
+        cx.observe_window_bounds(window, |player, window, _| {
+            player.capture_window(window);
+            if player.media.is_some() {
+                player.redraw = true;
+                player.render_wakeup.notify_one();
+            }
+        })
+        .detach();
         let render_wakeup = player.render_wakeup.clone();
         cx.spawn_in(window, async move |view, cx| {
             let mut interval = Duration::from_millis(12);
@@ -458,7 +479,7 @@ impl Player {
         } else {
             0.0
         };
-        self.reset_media(window);
+        self.reset_media(window, cx);
         self.queue.current = Some(index);
         self.name = Some(source.label().into());
         self.source = Some(source.clone());
@@ -518,7 +539,7 @@ impl Player {
         cx.notify();
     }
 
-    fn reset_media(&mut self, window: &mut Window) {
+    fn reset_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.media_generation += 1;
         self.media = None;
         self.smart.reset();
@@ -540,9 +561,10 @@ impl Player {
         self.chapters.clear();
         self.metadata = Metadata::default();
         self.album_art = false;
-        self.jump_input = None;
+        self.stage_click = None;
         self.notice = None;
-        self.actual_size = false;
+        self.snapshot_notice = None;
+        self.leave_actual_size(window, cx);
         self.redraw = false;
         self.subtitle_status = SubtitleStatus::Idle;
         self.online_subtitles = online_subtitles::Search::default();
@@ -618,7 +640,7 @@ impl Player {
             Ok(Some(media)) => self.media = Some(media),
             Ok(None) => {}
             Err(error) => {
-                self.reset_media(window);
+                self.reset_media(window, cx);
                 self.error = Some(error);
             }
         }
@@ -800,6 +822,21 @@ impl Player {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
+        if self
+            .fullscreen_controls_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.fullscreen_controls_until = None;
+            cx.notify();
+        }
+        if self
+            .snapshot_notice
+            .as_ref()
+            .is_some_and(|(_, expires)| Instant::now() >= *expires)
+        {
+            self.snapshot_notice = None;
+            cx.notify();
+        }
         self.poll_export(cx);
         self.poll_torrent(window, cx);
         self.poll_ed2k(cx);
@@ -814,22 +851,20 @@ impl Player {
                 cx.notify();
             }
         }
-        if let Some((time, frame)) = self.previews.as_ref().and_then(PreviewDecoder::take_frame)
-            && self
-                .preview_time
-                .is_some_and(|target| target.rotation == time.rotation)
-            && self
-                .thumbnail
+        if let Some(time) = self.preview_time
+            && self.thumbnail.as_ref().is_none_or(|(old, _)| *old != time)
+            && let Some(frame) = self
+                .previews
                 .as_ref()
-                .is_none_or(|(previous, _)| *previous != time)
+                .and_then(|decoder| decoder.frame(time))
         {
-            if let Some((_, old)) = self.thumbnail.replace((time, render_image(frame))) {
+            let image = render_image((*frame).clone());
+            if let Some((_, old)) = self.thumbnail.replace((time, image)) {
                 let _ = window.drop_image(old);
             }
             cx.notify();
         }
-        if self.hover.is_none()
-            && !self.seek_committed
+        if self.preview_time.is_none()
             && let Some((_, old)) = self.thumbnail.take()
         {
             let _ = window.drop_image(old);
@@ -839,48 +874,35 @@ impl Player {
             return Duration::from_millis(60);
         }
         let scrubbing = self.drag == Some(Slider::Progress);
-        let local_preview = self.previews.is_some();
-        if scrubbing
-            && !local_preview
-            && let Some(position) = self.seek_preview
-            && self.media.as_ref().is_some_and(|media| !media.seeking())
-            && self.drag_seek.is_none_or(|(when, previous)| {
-                position != previous && when.elapsed() >= Duration::from_millis(90)
-            })
-        {
-            self.control(cx, |media| media.preview_seek(position));
-            self.drag_seek = Some((Instant::now(), position));
-        }
         let Some(media) = self.media.as_mut() else {
             return Duration::from_millis(100);
         };
-        let redraw = std::mem::take(&mut self.redraw);
-        let preview_only = scrubbing && local_preview;
         let result = (|| {
             media.poll_events(0.0)?;
-            let seek_result = if self.seek_committed {
-                media.take_seek_result()
-            } else {
-                None
-            };
-            // Property reads can wait on the decoder during an exact seek.
-            let state = if self.seek_committed && self.path.is_some() && seek_result.is_none() {
-                self.playback
-            } else {
-                media.playback()
-            };
-            let (width, height) = if scrubbing
-                || self.seek_committed && (!self.actual_size || seek_result.is_none())
-            {
-                (960.0, 540.0)
-            } else if self.actual_size {
+            let seek_result = media.take_seek_result();
+            let seek_pending = self.seek_target.is_some() && seek_result.is_none();
+            let mut state = media.playback();
+            if seek_pending {
+                state.position = self.playback.position;
+                state.ended = self.playback.ended;
+            }
+            let viewport = window.viewport_size();
+            let scale = window.scale_factor();
+            let (width, height) = if self.actual_size {
                 (f64::INFINITY, f64::INFINITY)
-            } else {
+            } else if self.mini.is_some() {
                 (1920.0, 1080.0)
+            } else {
+                (
+                    f64::from((f32::from(viewport.width) * scale).clamp(1.0, 1920.0)),
+                    f64::from((f32::from(viewport.height) * scale).clamp(1.0, 1080.0)),
+                )
             };
-            let frame = if preview_only && !redraw {
+            let frame = if seek_pending {
+                media.skip_pending_frame()?;
                 None
             } else {
+                let redraw = std::mem::take(&mut self.redraw);
                 media.render_frame(width, height, redraw || seek_result.is_some())?
             };
             Ok((state, frame, seek_result))
@@ -909,24 +931,18 @@ impl Player {
                     self.album_art = media.audio_only();
                     if self.album_art || !media.has_video_track() {
                         self.close_mini(cx);
-                    } else if state.seekable
-                        && let (Ok(engine), Some(path)) = (&self.engine, &self.path)
-                    {
-                        self.previews = Some(PreviewDecoder::start(engine.clone(), path.clone()));
                     }
                     self.save_library();
                 }
                 if let Some(result) = seek_result {
-                    self.seek_committed = false;
-                    self.seek_preview = None;
-                    match result {
-                        Ok(()) => self.redraw = state.video && !self.actual_size,
-                        Err(error) => self.error = Some(error),
+                    self.seek_target = None;
+                    if let Err(error) = result {
+                        self.error = Some(error);
                     }
                     self.request_preview();
                     cx.notify();
                 }
-                if !previous.ended && state.ended && !scrubbing && !self.seek_committed {
+                if !previous.ended && state.ended && !scrubbing && self.seek_target.is_none() {
                     self.save_library();
                     if let Some(index) = self.queue.next(1, true) {
                         let repeat = self.queue.current == Some(index);
@@ -949,20 +965,13 @@ impl Player {
                     || previous.ended != state.ended
                     || previous.video != state.video
                     || previous.buffering != state.buffering
+                    || previous.seekable != state.seekable
                     || previous.duration != state.duration
                     || (previous.position * 4.0) as u64 != (state.position * 4.0) as u64
                 {
                     cx.notify();
                 }
-                if scrubbing && !local_preview {
-                    return Duration::from_millis(33);
-                }
-                if self.redraw
-                    || !state.ready
-                    || scrubbing
-                    || self.seek_committed
-                    || self.hover.is_some()
-                {
+                if self.redraw || !state.ready || self.seek_target.is_some() {
                     return Duration::from_millis(12);
                 }
                 if state.video && !state.paused && !state.ended {
@@ -971,7 +980,7 @@ impl Player {
             }
             Err(error) => {
                 self.save_library();
-                self.reset_media(window);
+                self.reset_media(window, cx);
                 self.close_mini(cx);
                 self.error = Some(error);
                 cx.notify();
@@ -1012,11 +1021,13 @@ impl Player {
         }
         let playback = self.playback;
         if playback.ready {
-            if self.control(cx, |media| media.toggle(playback)) {
-                self.playback.paused = !(playback.ended || playback.paused);
-                if playback.ended {
-                    self.playback.position = 0.0;
-                    self.smart_seek();
+            let replay = playback.ended && self.seek_target.is_none();
+            let paused = !playback.paused && !replay;
+            if self.control(cx, |media| media.set_paused(paused)) {
+                self.playback.paused = paused;
+                self.render_wakeup.notify_one();
+                if replay {
+                    self.seek(0.0, cx);
                 }
             }
         } else if self.media.is_none()
@@ -1027,16 +1038,32 @@ impl Player {
     }
 
     fn seek(&mut self, position: f64, cx: &mut Context<Self>) {
-        if self.playback.seekable && self.playback.duration > 0.0 {
+        if self.playback.seekable
+            && self.playback.duration > 0.0
+            && let Some(media) = &mut self.media
+        {
             let position = position.clamp(0.0, self.playback.duration);
-            if self.control(cx, |media| media.seek(position)) {
-                self.seek_committed = false;
-                self.seek_preview = None;
-                self.redraw = true;
-                self.playback.position = position;
-                self.smart_seek();
+            match media.commit_seek(position) {
+                Ok(()) => {
+                    self.seek_target = Some(position);
+                    self.error = None;
+                    self.smart_seek();
+                    self.request_preview();
+                    self.render_wakeup.notify_one();
+                }
+                Err(error) => {
+                    self.seek_target = None;
+                    self.error = Some(error);
+                }
             }
+            cx.notify();
         }
+    }
+
+    fn timeline_position(&self) -> f64 {
+        self.seek_preview
+            .or(self.seek_target)
+            .unwrap_or(self.playback.position)
     }
 
     fn change_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
@@ -1187,8 +1214,7 @@ impl Player {
 
     fn reset_timeline(&mut self, window: &mut Window) {
         self.drag = None;
-        self.drag_seek = None;
-        self.seek_committed = false;
+        self.seek_target = None;
         self.seek_preview = None;
         self.hover = None;
         self.preview_time = None;
@@ -1208,12 +1234,17 @@ impl Player {
     }
 
     fn request_preview(&mut self) {
-        let time = if !self.seek_committed
+        let time = if self.seek_target.is_none()
+            && self.playback.video
+            && !self.album_art
             && let Some((seconds, _)) = self.hover
-            && let Some(media) = &self.media
+            && let (Some(media), Some(path), Ok(engine)) = (&self.media, &self.path, &self.engine)
         {
+            self.previews.get_or_insert_with(|| {
+                PreviewDecoder::start(engine.clone(), path.clone(), self.render_wakeup.clone())
+            });
             Some(PreviewTime {
-                seconds: (seconds * 10.0).round() / 10.0,
+                seconds: (seconds * 2.0).round() / 2.0,
                 rotation: media.rotation_offset(),
             })
         } else {
@@ -1224,20 +1255,18 @@ impl Player {
         {
             decoder.request(time);
             self.preview_time = time;
+            self.render_wakeup.notify_one();
         }
     }
 
     fn thumbnail(&self) -> Option<&Arc<RenderImage>> {
         let (time, frame) = self.thumbnail.as_ref()?;
-        (self.media.as_ref()?.rotation_offset() == time.rotation).then_some(frame)
+        (self.preview_time == Some(*time)).then_some(frame)
     }
 
     fn scrub_frame(&self) -> Option<&Arc<RenderImage>> {
-        let (time, _) = self.thumbnail.as_ref()?;
-        let target = self.seek_preview?;
-        (self.drag == Some(Slider::Progress)
-            || self.seek_committed && (time.seconds - target).abs() <= 0.1)
-            .then(|| self.thumbnail())
+        (self.drag == Some(Slider::Progress))
+            .then(|| self.thumbnail.as_ref().map(|(_, frame)| frame))
             .flatten()
     }
 
@@ -1258,24 +1287,10 @@ impl Player {
     }
 
     fn finish_slide(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take() == Some(Slider::Progress) {
-            self.drag_seek = None;
-            if let (Some(position), Some(media)) = (self.seek_preview, &mut self.media) {
-                match media.commit_seek(position) {
-                    Ok(()) => {
-                        self.seek_committed = true;
-                        self.error = None;
-                        self.render_wakeup.notify_one();
-                    }
-                    Err(error) => {
-                        self.seek_preview = None;
-                        self.redraw = true;
-                        self.error = Some(error);
-                    }
-                }
-                self.request_preview();
-                cx.notify();
-            }
+        if self.drag.take() == Some(Slider::Progress)
+            && let Some(position) = self.seek_preview.take()
+        {
+            self.seek(position, cx);
         }
     }
 
@@ -1284,9 +1299,7 @@ impl Player {
         let vertical = slider == Slider::Speed;
         let enabled = slider != Slider::Progress || self.playback.seekable && duration > 0.0;
         let value = match slider {
-            Slider::Progress if enabled => {
-                self.seek_preview.unwrap_or(self.playback.position) / duration
-            }
+            Slider::Progress if enabled => self.timeline_position() / duration,
             Slider::Progress => 0.0,
             Slider::Volume => self.displayed_volume() / 100.0,
             Slider::Speed => self.speed_index() as f64 / (SPEEDS.len() - 1) as f64,
@@ -1427,9 +1440,6 @@ impl Player {
                         let value = fraction(bounds, event.position, vertical);
                         player.drag = Some(slider);
                         if slider == Slider::Progress {
-                            player.drag_seek = None;
-                            player.seek_committed = false;
-                            player.smart_seek();
                             player.hover_progress(Some(hover_at(bounds, value, duration)), cx);
                         }
                         player.slide(slider, value, cx);
@@ -1544,7 +1554,7 @@ impl Player {
                         .border_1()
                         .border_color(rgb(BORDER))
                         .bg(rgb(SURFACE))
-                        .when(self.playback.video && !self.album_art, |this| {
+                        .when(self.previews.is_some(), |this| {
                             this.child(div().relative().h(px(106.0)).bg(rgb(STAGE)).when_some(
                                 self.thumbnail(),
                                 |this, frame| {
@@ -1569,13 +1579,8 @@ impl Player {
             })
     }
 
-    fn controls(
-        &self,
-        fullscreen: bool,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let position = self.seek_preview.unwrap_or(self.playback.position);
+    fn controls(&self, fullscreen: bool, compact: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let position = self.timeline_position();
         let slider_width = px(if compact { 64.0 } else { 80.0 });
         let (play_icon, play_label) = if self.playback.ended {
             (Icon::Replay, "重播 · 空格")
@@ -1797,12 +1802,19 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
         let export_available = self.can_export_video();
-        let window_hovered = window.is_window_hovered();
-        let toolbar_visible = self.toolbar_visible && window_hovered;
         #[cfg(not(target_os = "macos"))]
-        let sidebar_toggle_visible = window_hovered;
+        let pointer_inside = window.is_window_hovered();
         #[cfg(target_os = "macos")]
-        let sidebar_toggle_visible = self.pointer_inside;
+        let pointer_inside = self.pointer_inside;
+        let fullscreen_controls = self.fullscreen_controls_until.is_some()
+            || self.drag.is_some()
+            || self.playback.ready && (self.playback.paused || self.playback.ended);
+        let toolbar_visible = if fullscreen {
+            fullscreen_controls
+        } else {
+            pointer_inside
+        };
+        let sidebar_toggle_visible = pointer_inside && (!fullscreen || fullscreen_controls);
         let label = self.name.clone().unwrap_or_default();
         let audio = self.playback.ready && (!self.playback.video || self.album_art);
         let title = self
@@ -1825,11 +1837,7 @@ impl Render for Player {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(STAGE))
-            .on_hover(cx.listener(|player, hovered: &bool, _, cx| {
-                player.toolbar_visible = *hovered;
-                cx.notify();
-            }));
+            .bg(rgb(STAGE));
         let preview = self.scrub_frame();
         let stage = if audio {
             stage
@@ -1878,7 +1886,7 @@ impl Render for Player {
                     )
                 })
         } else if let Some(frame) = preview.or(self.frame.as_ref()) {
-            stage.child(video_image(
+            let image = video_image(
                 frame.clone(),
                 if self.slide.is_some() {
                     AspectRatio::Original
@@ -1886,7 +1894,17 @@ impl Render for Player {
                     self.library.aspect_ratio
                 },
                 self.actual_size && preview.is_none(),
-            ))
+            );
+            stage.child(if self.actual_size && !fullscreen && toolbar_visible {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .top(px(TOOLBAR_HEIGHT))
+                    .child(image)
+                    .into_any_element()
+            } else {
+                image
+            })
         } else if self.error.is_none()
             && self
                 .slide
@@ -1947,6 +1965,14 @@ impl Render for Player {
                         .text_color(rgb(MUTED))
                         .child(detail),
                 )
+                .when(self.error.is_some(), |this| {
+                    this.child(
+                        button("open-other-file", ButtonState::Primary)
+                            .px_4()
+                            .child("打开其他文件")
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(Open), cx)),
+                    )
+                })
         };
         let stage = stage
             .when_some(self.smart_caption(), |this, text| {
@@ -1960,7 +1986,30 @@ impl Render for Player {
                         .inset_0()
                         .when(toolbar_visible, |this| this.top(px(TOOLBAR_HEIGHT)))
                         .cursor_pointer()
-                        .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx))),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|player, event: &MouseDownEvent, _, _| {
+                                if event.click_count == 2 {
+                                    player.stage_click = None;
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(|player, click: &gpui::ClickEvent, window, cx| {
+                            match click.click_count() {
+                                1 => {
+                                    let delay = tools::double_click_interval();
+                                    player.stage_click =
+                                        Some(cx.spawn_in(window, async move |view, cx| {
+                                            cx.background_executor().timer(delay).await;
+                                            let _ = view.update_in(cx, |player, window, cx| {
+                                                player.toggle(window, cx)
+                                            });
+                                        }));
+                                }
+                                2 if !window.is_fullscreen() => tools::toggle_maximized(window),
+                                _ => {}
+                            }
+                        })),
                 )
             })
             .when(toolbar_visible, |this| {
@@ -1979,10 +2028,33 @@ impl Render for Player {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(label),
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .pr_3()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(rgb(MUTED))
+                                        .child(label),
+                                )
+                                .when(!fullscreen, |this| {
+                                    #[cfg(target_os = "windows")]
+                                    let this = this.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|player, event: &MouseDownEvent, _, _| {
+                                            player.toolbar_drag = Some(event.position);
+                                        }),
+                                    );
+                                    #[cfg(target_os = "macos")]
+                                    let this =
+                                        this.on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            tools::start_window_drag(window);
+                                        });
+                                    this
+                                }),
                         )
                         .child(self.top_toolbar(export_available)),
                 )
@@ -2045,22 +2117,18 @@ impl Render for Player {
             .on_action(cx.listener(|player, _: &Stop, window, cx| {
                 if player.has_source() {
                     player.save_library();
-                    player.reset_media(window);
+                    player.reset_media(window, cx);
                     player.close_mini(cx);
                     player.error = None;
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|player, _: &Jump, _, cx| {
-                if player.playback.duration > 0.0 {
-                    player.jump_input = if player.jump_input.is_some() {
-                        None
-                    } else {
-                        Some(String::new())
-                    };
-                    player.notice = None;
-                    cx.notify();
+            .on_action(cx.listener(|player, _: &ToggleTopmost, window, cx| {
+                match tools::set_topmost(window, !player.topmost) {
+                    Ok(()) => player.topmost = !player.topmost,
+                    Err(error) => player.notice = Some(format!("无法切换窗口置顶 · {error}")),
                 }
+                cx.notify();
             }))
             .on_action(cx.listener(|player, _: &Snapshot, window, cx| player.snapshot(window, cx)))
             .on_action(
@@ -2069,12 +2137,8 @@ impl Render for Player {
             .on_action(cx.listener(|player, _: &ExportVideo, window, cx| {
                 player.open_video_export(window, cx)
             }))
-            .on_action(cx.listener(|player, _: &ActualSize, _, cx| {
-                if player.playback.video && !player.album_art {
-                    player.actual_size = !player.actual_size;
-                    player.redraw = true;
-                    cx.notify();
-                }
+            .on_action(cx.listener(|player, _: &ActualSize, window, cx| {
+                player.toggle_actual_size(window, cx);
             }))
             .on_action(cx.listener(|player, _: &PictureInPicture, window, cx| {
                 player.picture_in_picture(window, cx)
@@ -2083,9 +2147,6 @@ impl Render for Player {
                 cx.listener(|player, _: &PreviousChapter, _, cx| player.step_chapter(-1, cx)),
             )
             .on_action(cx.listener(|player, _: &NextChapter, _, cx| player.step_chapter(1, cx)))
-            .on_key_down(cx.listener(|player, event: &gpui::KeyDownEvent, _, cx| {
-                player.jump_key(event, cx);
-            }))
             .on_action(cx.listener(|player, _: &RotateLeft, window, cx| {
                 player.rotate(Some(-90), window, cx)
             }))
@@ -2108,14 +2169,14 @@ impl Render for Player {
                 if player.slide.is_some() {
                     player.next_item(-1, window, cx)
                 } else {
-                    player.seek(player.playback.position - 5.0, cx)
+                    player.seek(player.timeline_position() - 5.0, cx)
                 }
             }))
             .on_action(cx.listener(|player, _: &Forward, window, cx| {
                 if player.slide.is_some() {
                     player.next_item(1, window, cx)
                 } else {
-                    player.seek(player.playback.position + 5.0, cx)
+                    player.seek(player.timeline_position() + 5.0, cx)
                 }
             }))
             .on_action(cx.listener(|player, _: &VolumeUp, _, cx| {
@@ -2125,15 +2186,16 @@ impl Render for Player {
                 player.change_volume(player.volume - 5.0, cx)
             }))
             .on_action(cx.listener(|player, _: &Mute, _, cx| player.mute(cx)))
-            .on_action(|_: &Fullscreen, window, _| window.toggle_fullscreen())
+            .on_action(cx.listener(|player, _: &Fullscreen, window, _| {
+                player.fullscreen_controls_until = None;
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|player, _: &LeaveFullscreen, window, cx| {
                 if player.speed_open {
                     player.speed_open = false;
                     cx.notify();
-                } else if player.jump_input.take().is_some() {
-                    player.notice = None;
-                    cx.notify();
                 } else if window.is_fullscreen() {
+                    player.fullscreen_controls_until = None;
                     window.toggle_fullscreen();
                 }
             }))
@@ -2153,18 +2215,20 @@ impl Render for Player {
                             .flex_1()
                             .min_h_0()
                             .child(stage)
+                            .on_children_prepainted({
+                                let stage_size = self.stage_size.clone();
+                                move |children, _, _| stage_size.set(children[0].size)
+                            })
                             .when(self.sidebar_open, |this| this.child(self.sidebar(cx))),
                     ),
             )
-            .when_some(self.jump_input.as_deref(), |this, input| {
-                this.child(self.jump_bar(input, cx))
-            })
             .when_some(self.export_progress(cx), |this, progress| {
                 this.child(progress)
             })
             .when_some(
                 self.notice
                     .as_deref()
+                    .or_else(|| self.snapshot_notice.as_ref().map(|(text, _)| text.as_str()))
                     .or_else(|| {
                         (self.frame.is_some() || audio)
                             .then_some(self.error.as_deref())
@@ -2185,10 +2249,64 @@ impl Render for Player {
                     )
                 },
             )
-            .child(self.controls(fullscreen, window.viewport_size().width < px(850.0), cx));
+            .when(!fullscreen || fullscreen_controls, |this| {
+                let controls =
+                    self.controls(fullscreen, window.viewport_size().width < px(850.0), cx);
+                this.child(if fullscreen {
+                    controls.absolute().bottom_0().left_0().right_0().occlude()
+                } else {
+                    controls
+                })
+            })
+            .when(fullscreen, |this| {
+                let moved = cx.listener(|player, _: &MouseMoveEvent, _, cx| {
+                    let until = Instant::now() + Duration::from_secs(2);
+                    if player.fullscreen_controls_until.replace(until).is_none() {
+                        cx.notify();
+                    }
+                });
+                this.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |event, phase, window, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    moved(event, window, cx);
+                                }
+                            });
+                        },
+                    )
+                    .absolute(),
+                )
+            });
         let root = div().relative().size_full().child(player);
+        #[cfg(target_os = "windows")]
+        let root = root
+            .on_mouse_move(cx.listener(|player, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    player.toolbar_drag = None;
+                } else if let Some(origin) = player.toolbar_drag
+                    && ((event.position.x - origin.x).abs() >= px(5.0)
+                        || (event.position.y - origin.y).abs() >= px(5.0))
+                {
+                    player.toolbar_drag = None;
+                    if window.is_maximized() {
+                        tools::restore_for_drag(
+                            window,
+                            origin.x / window.viewport_size().width,
+                            cx,
+                        );
+                    } else {
+                        tools::start_window_drag(window);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|player, _: &MouseUpEvent, _, _| player.toolbar_drag = None),
+            );
         #[cfg(target_os = "macos")]
-        let root = root.child(self.pointer_tracking(cx));
+        let root = root.child(track_pointer(cx, |player| &mut player.pointer_inside));
         if let Some(input) = &self.links {
             root.child(self.link_panel(input, cx))
         } else {
@@ -2199,41 +2317,45 @@ impl Render for Player {
     }
 }
 
-impl Player {
-    #[cfg(target_os = "macos")]
-    fn pointer_tracking(&self, cx: &Context<Self>) -> impl IntoElement {
-        // GPUI reports window activation as hover on macOS.
-        let moved = cx.listener(|player, event: &MouseMoveEvent, window, cx| {
-            let inside = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size())
-                .contains(&event.position);
-            if player.pointer_inside != inside {
-                player.pointer_inside = inside;
-                cx.notify();
-            }
-        });
-        let exited = cx.listener(|player, _: &MouseExitEvent, _, cx| {
-            if std::mem::take(&mut player.pointer_inside) {
-                cx.notify();
-            }
-        });
-        canvas(
-            |_, _, _| (),
-            move |_, _, window, _| {
-                window.on_mouse_event(move |event, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        moved(event, window, cx);
-                    }
-                });
-                window.on_mouse_event(move |event, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        exited(event, window, cx);
-                    }
-                });
-            },
-        )
-        .absolute()
-    }
+#[cfg(target_os = "macos")]
+fn track_pointer<T: 'static>(
+    cx: &Context<T>,
+    pointer_inside: fn(&mut T) -> &mut bool,
+) -> impl IntoElement {
+    // GPUI reports window activation as hover on macOS.
+    let moved = cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+        let inside =
+            Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()).contains(&event.position);
+        let state = pointer_inside(view);
+        if *state != inside {
+            *state = inside;
+            cx.notify();
+        }
+    });
+    let exited = cx.listener(move |view, _: &MouseExitEvent, _, cx| {
+        if std::mem::take(pointer_inside(view)) {
+            cx.notify();
+        }
+    });
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    moved(event, window, cx);
+                }
+            });
+            window.on_mouse_event(move |event, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    exited(event, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+}
 
+impl Player {
     fn top_toolbar(&self, export_available: bool) -> gpui::Div {
         div()
             .flex()
@@ -2317,11 +2439,15 @@ impl Player {
                 },
             )
             .child(action_button(
-                "jump",
-                Icon::Clock,
-                "跳转到时间 · J",
-                Jump,
-                self.playback.duration > 0.0,
+                "pin",
+                Icon::Pin,
+                if self.topmost {
+                    "取消置顶"
+                } else {
+                    "窗口置顶"
+                },
+                ToggleTopmost,
+                ButtonState::selected(self.topmost),
             ))
     }
 }
@@ -2398,7 +2524,7 @@ fn video_image(
         .inset_0()
         .size_full()
         .object_fit(if actual_size {
-            ObjectFit::None
+            ObjectFit::ScaleDown
         } else {
             ObjectFit::Contain
         })
@@ -2456,12 +2582,22 @@ fn icon_button(
     label: impl Into<SharedString>,
     state: impl Into<ButtonState>,
 ) -> gpui::Stateful<gpui::Div> {
+    icon_button_with_size(id, icon, label, state, px(20.0))
+}
+
+fn icon_button_with_size(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    state: impl Into<ButtonState>,
+    icon_size: Pixels,
+) -> gpui::Stateful<gpui::Div> {
     let state = state.into();
     let color = state.color();
     let label = label.into();
     button(id, state)
         .w(px(36.0))
-        .child(icon.element(color))
+        .child(icon.element(color).size(icon_size))
         .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into())
 }
 
