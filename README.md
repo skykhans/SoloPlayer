@@ -28,8 +28,8 @@ Solo Player 是用 Rust、GPUI 和 libmpv 开发的 Windows 与 macOS 音视频�
 
 ## 链接播放
 
-- 将 HTTP/HTTPS 媒体、远程 `.torrent`、`magnet:` 或 `ed2k://|file|…` 链接复制到剪贴板，点击工具栏的链接图标。快捷键为 `Ctrl+Shift+O`（Windows）或 `⌘⇧O`（macOS）。
-- 本地 `.torrent` 可直接打开或拖进窗口。内置 BT 引擎将种子中的音视频加入队列，有可用种源时边下载边播放。
+- 点击底部的链接图标，粘贴 HTTP/HTTPS 媒体、远程 `.torrent`、`magnet:` 或 `ed2k://|file|…` 链接，再点击「播放」。从「粘贴列表」选中之前的地址即可再次播放。打开链接的快捷键为 `Ctrl+Shift+O`（Windows）或 `⌘⇧O`（macOS）。
+- 本地 `.torrent` 可直接打开或拖进窗口。BT 链接或种子含有多个可播放文件时，会弹出列表。选中文件并点击「播放」后开始下载，其他可播放文件也会加入队列。只有一个可播放文件时直接开始。
 - eD2k 通过本机 aMule 下载并在校验完成后播放。启用 aMule 的本地外部连接，配置 `amulecmd` 能从命令行连接，并在启动播放器前将 `SOLO_AMULE_INCOMING` 指向 aMule 的已完成下载目录。
 
 ## 智能字幕

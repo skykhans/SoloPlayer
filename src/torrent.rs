@@ -35,15 +35,20 @@ pub struct Stream {
     pub selected: usize,
 }
 
+pub enum Event {
+    ChooseFile(Vec<File>, oneshot::Sender<usize>),
+    StreamReady(Stream),
+}
+
 pub struct Worker {
-    pub result: Receiver<Result<Stream, String>>,
+    pub events: Receiver<Result<Event, String>>,
     cancel: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
     pub fn start(input: Input, file_id: Option<usize>) -> std::io::Result<Self> {
-        let (send, result) = mpsc::channel();
+        let (send, events) = mpsc::channel();
         let (cancel, stopped) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("solo-bt".into())
@@ -70,7 +75,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
-            result,
+            events,
             cancel: Some(cancel),
             thread: Some(thread),
         })
@@ -98,7 +103,7 @@ async fn serve(
     input: Input,
     file_id: Option<usize>,
     cache: &Path,
-    send: &mpsc::Sender<Result<Stream, String>>,
+    send: &mpsc::Sender<Result<Event, String>>,
 ) -> Result<(), String> {
     let source = match input {
         Input::File(path) => AddTorrent::from_bytes(
@@ -148,11 +153,28 @@ async fn serve(
             })
         })
         .collect();
+    let file_id = match (file_id, files.as_slice()) {
+        (Some(id), _) => id,
+        (None, []) => return Err("种子中没有可播放的音视频".into()),
+        (None, [file]) => file.id,
+        (None, _) => {
+            let (select, selected) = oneshot::channel();
+            if send
+                .send(Ok(Event::ChooseFile(files.clone(), select)))
+                .is_err()
+            {
+                return Ok(());
+            }
+            let Ok(id) = selected.await else {
+                return Ok(());
+            };
+            id
+        }
+    };
     let selected = files
         .iter()
-        .position(|file| file_id.is_none_or(|id| id == file.id))
+        .position(|file| file.id == file_id)
         .ok_or("种子中找不到所选音视频")?;
-    let file_id = files[selected].id;
     let AddTorrentResponse::Added(torrent_id, handle) = session
         .add_torrent(
             AddTorrent::from_bytes(list.torrent_bytes),
@@ -196,11 +218,11 @@ async fn serve(
         }),
     );
     if send
-        .send(Ok(Stream {
+        .send(Ok(Event::StreamReady(Stream {
             url,
             files,
             selected,
-        }))
+        })))
         .is_err()
     {
         return Ok(());

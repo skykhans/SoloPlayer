@@ -16,11 +16,15 @@ impl Player {
             self.links = Some(input);
         }
         self.links.as_ref().unwrap().read(cx).focus.focus(window);
+        cx.notify();
     }
 
     fn close_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.links = None;
-        self.focus.focus(window);
+        self.torrent_picker
+            .as_ref()
+            .map_or(&self.focus, |picker| &picker.focus)
+            .focus(window);
         cx.notify();
     }
 
@@ -48,7 +52,6 @@ impl Player {
         if Source::from_link(&text).is_some() {
             self.remember_link(text);
         }
-        cx.notify();
     }
 
     fn play_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -63,8 +66,8 @@ impl Player {
         };
         self.remember_link(text);
         self.close_links(window, cx);
-        let index = self.queue.add(source);
-        self.play_item(index, true, window, cx);
+        let index = self.queue.add(source.clone());
+        self.play_source(index, source, true, window, cx);
     }
 
     pub(super) fn link_panel(

@@ -5,6 +5,8 @@ use std::{
     sync::Arc,
 };
 
+use tokio::sync::Notify;
+
 mod export;
 pub use export::{ExportFormat, VideoExport};
 
@@ -25,6 +27,7 @@ const FORMAT_INT64: c_int = 4;
 const FORMAT_DOUBLE: c_int = 5;
 const EVENT_NONE: c_int = 0;
 const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_SET_PROPERTY_REPLY: c_int = 4;
 const EVENT_COMMAND_REPLY: c_int = 5;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
@@ -109,10 +112,12 @@ mpv_api! {
     mpv_get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     mpv_get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
     mpv_set_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *const c_void) -> c_int,
+    mpv_set_property_async: unsafe extern "C" fn(Handle, u64, *const c_char, c_int, *const c_void) -> c_int,
     mpv_set_property_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     mpv_free: unsafe extern "C" fn(*mut c_void),
     mpv_wait_event: unsafe extern "C" fn(Handle, f64) -> *const Event,
     mpv_render_context_create: unsafe extern "C" fn(*mut RenderContext, Handle, *mut RenderParam) -> c_int,
+    mpv_render_context_set_update_callback: unsafe extern "C" fn(RenderContext, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void),
     mpv_render_context_update: unsafe extern "C" fn(RenderContext) -> u64,
     mpv_render_context_render: unsafe extern "C" fn(RenderContext, *mut RenderParam) -> c_int,
     mpv_render_context_free: unsafe extern "C" fn(RenderContext),
@@ -172,12 +177,14 @@ pub struct Media {
     api: Arc<Mpv>,
     handle: NonNull<c_void>,
     render: Option<NonNull<c_void>>,
+    render_wakeup: Option<Arc<Notify>>,
     ready: bool,
     pub restart_count: u64,
     source_rotation: Option<i64>,
     rotation_offset: i64,
     subtitle_result: Option<Result<()>>,
     seek_request: u64,
+    seek_restart: u64,
     seek_result: Option<Result<()>>,
     surface: Vec<u8>,
 }
@@ -239,6 +246,7 @@ impl Media {
             (c"config", c"no"),
             (c"vo", c"libmpv"),
             (c"keep-open", c"yes"),
+            (c"hr-seek", c"yes"),
             // The software render API does not rotate the pixels itself.
             (c"video-rotate", c"no"),
             (c"sub-auto", c"exact"),
@@ -303,12 +311,14 @@ impl Media {
             api,
             handle,
             render: None,
+            render_wakeup: None,
             ready: false,
             restart_count: 0,
             source_rotation: None,
             rotation_offset: 0,
             subtitle_result: None,
             seek_request: ADD_SUBTITLE,
+            seek_restart: 0,
             seek_result: None,
             surface: Vec::new(),
         })
@@ -354,7 +364,7 @@ impl Media {
                 EVENT_COMMAND_REPLY if event.reply_userdata == ADD_SUBTITLE => {
                     self.subtitle_result = Some(self.api.check(event.error));
                 }
-                EVENT_COMMAND_REPLY if event.reply_userdata == self.seek_request => {
+                EVENT_SET_PROPERTY_REPLY if event.reply_userdata == self.seek_request => {
                     self.seek_result = Some(self.api.check(event.error));
                 }
                 EVENT_END_FILE => {
@@ -367,12 +377,11 @@ impl Media {
         Ok(())
     }
 
-    pub fn playback(&mut self) -> Result<Playback> {
-        self.poll_events(0.0)?;
+    pub fn playback(&self) -> Playback {
         if !self.ready {
-            return Ok(Playback::default());
+            return Playback::default();
         }
-        Ok(Playback {
+        Playback {
             ready: true,
             position: self.property(c"time-pos", FORMAT_DOUBLE).unwrap_or(0.0),
             duration: self.property(c"duration", FORMAT_DOUBLE).unwrap_or(0.0),
@@ -381,7 +390,7 @@ impl Media {
             video: self.property::<i64>(c"dwidth", FORMAT_INT64).is_some(),
             buffering: self.property::<c_int>(c"paused-for-cache", FORMAT_FLAG) == Some(1),
             seekable: self.property::<c_int>(c"seekable", FORMAT_FLAG) == Some(1),
-        })
+        }
     }
 
     pub fn toggle(&self, playback: Playback) -> Result<()> {
@@ -408,12 +417,24 @@ impl Media {
 
     pub fn commit_seek(&mut self, position: f64) -> Result<()> {
         self.seek_request += 1;
+        self.seek_restart = self.restart_count;
         self.seek_result = None;
-        self.seek_async(position, c"absolute+exact", self.seek_request)
+        // Setting time-pos replaces a seek in progress without the seek command's delay.
+        self.api.check(unsafe {
+            (self.api.mpv_set_property_async)(
+                self.handle.as_ptr(),
+                self.seek_request,
+                c"time-pos".as_ptr(),
+                FORMAT_DOUBLE,
+                ptr::from_ref(&position).cast(),
+            )
+        })
     }
 
     pub fn take_seek_result(&mut self) -> Option<Result<()>> {
-        if self.seek_result.as_ref()?.is_err() || !self.seeking() {
+        if self.seek_result.as_ref()?.is_err()
+            || (self.restart_count != self.seek_restart && !self.seeking())
+        {
             return self.seek_result.take();
         }
         None
@@ -631,12 +652,35 @@ impl Media {
         self.property(property, FORMAT_DOUBLE).unwrap_or(0.0)
     }
 
+    pub fn set_render_wakeup(&mut self, wakeup: Arc<Notify>) {
+        unsafe extern "C" fn wake(data: *mut c_void) {
+            unsafe { &*data.cast::<Notify>() }.notify_one();
+        }
+
+        let render = self.render.expect("libmpv render context").as_ptr();
+        // Keep the callback data alive until the render context is freed.
+        unsafe {
+            (self.api.mpv_render_context_set_update_callback)(
+                render,
+                Some(wake),
+                Arc::as_ptr(&wakeup).cast_mut().cast(),
+            );
+        }
+        self.render_wakeup = Some(wakeup);
+    }
+
     pub fn render_frame(
         &mut self,
         max_width: f64,
         max_height: f64,
         redraw: bool,
     ) -> Result<Option<VideoFrame>> {
+        let render = self.render.expect("libmpv render context").as_ptr();
+        if unsafe { (self.api.mpv_render_context_update)(render) } & RENDER_UPDATE_FRAME == 0
+            && !redraw
+        {
+            return Ok(None);
+        }
         if self.source_rotation.is_none()
             && let Some(angle) = self.property::<i64>(c"video-dec-params/rotate", FORMAT_INT64)
         {
@@ -645,12 +689,6 @@ impl Media {
                 self.apply_rotation(angle)?;
             }
             self.source_rotation = Some(angle);
-        }
-        let render = self.render.expect("libmpv render context").as_ptr();
-        if unsafe { (self.api.mpv_render_context_update)(render) } & RENDER_UPDATE_FRAME == 0
-            && !redraw
-        {
-            return Ok(None);
         }
         let Some((width, height)) = self.video_size() else {
             return Ok(None);
@@ -664,13 +702,15 @@ impl Media {
         // libmpv recommends 64-byte pointer and stride alignment for software rendering.
         let stride = row_bytes.next_multiple_of(64);
         let size = stride * height as usize;
-        self.surface.resize(size + 63, 0);
+        if self.surface.len() < size + 63 {
+            self.surface.resize(size + 63, 0);
+        }
         let offset = self.surface.as_ptr().align_offset(64);
         let output = &mut self.surface[offset..offset + size];
         let dimensions = [width as c_int, height as c_int];
-        let dont_block: c_int = 0;
+        let block_for_target_time: c_int = 0;
         let mut params = [
-            RenderParam::from_ref(12, &dont_block),
+            RenderParam::from_ref(12, &block_for_target_time),
             RenderParam::from_ref(17, &dimensions),
             RenderParam::string(18, c"bgr0"),
             RenderParam::from_ref(19, &stride),

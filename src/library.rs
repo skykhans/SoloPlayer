@@ -148,6 +148,7 @@ pub fn is_audio_video(path: &Path) -> bool {
                     | "ts"
                     | "m2ts"
                     | "wmv"
+                    | "rmvb"
                     | "flv"
                     | "ogv"
                     | "y4m"
@@ -460,6 +461,9 @@ mod tests {
         library.play_order = PlayOrder::Single;
 
         let entry = Source::from_link("https://example.com/audio.flac").unwrap();
+        library
+            .pasted_links
+            .push("https://example.com/audio.flac".into());
         library.record(&entry, 52.0, 120.0);
         library.record(&episode, 0.0, 80.0);
         let folder = tempfile::tempdir().unwrap();
@@ -469,6 +473,20 @@ mod tests {
         assert_eq!(restored, library);
         assert_eq!(restored.resume_position(&episode), 0.0);
         assert_eq!(restored.resume_position(&entry), 52.0);
+    }
+
+    #[test]
+    fn validates_magnet_hash_and_accepts_sentence_punctuation() {
+        let magnet = "magnet:?xt=urn:btih:9AB41166132FEB97CFF0154E0D7A8530D9379936";
+        let source = Source::from_link(magnet).unwrap();
+        assert!(matches!(source, Source::Torrent(_, None)));
+        assert_eq!(Source::from_link(&format!(" {magnet}， ")), Some(source));
+        assert!(Source::from_link("magnet:?xt=urn:btih:invalid").is_none());
+    }
+
+    #[test]
+    fn realmedia_video_is_eligible_for_torrent_playback() {
+        assert!(is_audio_video(Path::new("video.RMVB")));
     }
 
     #[test]

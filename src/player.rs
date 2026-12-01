@@ -8,11 +8,12 @@ use std::{
 
 use gpui::{
     Action, Bounds, Context, DevicePixels, DispatchPhase, ElementId, ExternalPaths, FocusHandle,
-    FontWeight, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathPromptOptions, Pixels, RenderImage, SharedString, Window, actions, canvas, div,
-    fill, http_client::Url, img, point, prelude::*, px, rgb, size,
+    FontWeight, FutureExt, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, RenderImage, SharedString, Window, actions,
+    canvas, div, fill, http_client::Url, img, point, prelude::*, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
+use tokio::sync::Notify;
 
 use crate::{
     ed2k,
@@ -31,6 +32,7 @@ mod sidebar;
 mod slideshow;
 mod smart_subtitles;
 mod tools;
+mod torrent_picker;
 mod video_export;
 use export::ExportState;
 use sidebar::Page;
@@ -89,6 +91,7 @@ const LINK_HINT: &str = if cfg!(target_os = "macos") {
 };
 const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const PREVIEW_WIDTH: f32 = 192.0;
+const TOOLBAR_HEIGHT: f32 = 50.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slider {
@@ -116,6 +119,7 @@ pub struct Player {
     engine: Result<Arc<Mpv>, String>,
     media: Option<Media>,
     torrent: Option<torrent::Worker>,
+    torrent_picker: Option<torrent_picker::FilePicker>,
     ed2k_download: Option<(ed2k::Download, f64)>,
     resume_torrent: bool,
     stopped_torrents: Vec<torrent::Worker>,
@@ -133,6 +137,7 @@ pub struct Player {
     drag: Option<Slider>,
     drag_seek: Option<(Instant, f64)>,
     seek_committed: bool,
+    render_wakeup: Arc<Notify>,
     hover: Option<(f64, Pixels)>,
     previews: Option<PreviewDecoder>,
     preview_time: Option<PreviewTime>,
@@ -199,6 +204,7 @@ impl Player {
             engine,
             media: None,
             torrent: None,
+            torrent_picker: None,
             ed2k_download: None,
             resume_torrent: false,
             stopped_torrents: Vec::new(),
@@ -215,6 +221,7 @@ impl Player {
             drag: None,
             drag_seek: None,
             seek_committed: false,
+            render_wakeup: Arc::new(Notify::new()),
             hover: None,
             previews: None,
             preview_time: None,
@@ -279,10 +286,14 @@ impl Player {
         });
         cx.observe_window_bounds(window, |player, window, _| player.capture_window(window))
             .detach();
+        let render_wakeup = player.render_wakeup.clone();
         cx.spawn_in(window, async move |view, cx| {
             let mut interval = Duration::from_millis(12);
             loop {
-                cx.background_executor().timer(interval).await;
+                let _ = render_wakeup
+                    .notified()
+                    .with_timeout(interval, cx.background_executor())
+                    .await;
                 let Ok(next) = view.update_in(cx, |player, window, cx| player.tick(window, cx))
                 else {
                     break;
@@ -412,6 +423,17 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         let source = self.queue.items[index].clone();
+        self.play_source(index, source, resume, window, cx);
+    }
+
+    fn play_source(
+        &mut self,
+        index: usize,
+        source: Source,
+        resume: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.save_library();
         let slide_paused = self.slide.is_some()
             && self.playback.paused
@@ -491,6 +513,9 @@ impl Player {
         self.media = None;
         self.smart.reset();
         self.stop_torrent();
+        if self.torrent_picker.take().is_some() && self.links.is_none() {
+            self.focus.focus(window);
+        }
         self.ed2k_download = None;
         self.slide = None;
         self.path = None;
@@ -524,7 +549,7 @@ impl Player {
         let Some(result) =
             self.torrent
                 .as_ref()
-                .and_then(|worker| match worker.result.try_recv() {
+                .and_then(|worker| match worker.events.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -534,25 +559,40 @@ impl Player {
         else {
             return;
         };
-        let result = result.and_then(|stream| {
-            let Some(Source::Torrent(input, _)) = &self.source else {
+        let result = result.and_then(|event| {
+            let stream = match event {
+                torrent::Event::ChooseFile(files, select) => {
+                    let picker = torrent_picker::FilePicker::new(files, select, cx.focus_handle());
+                    if self.links.is_none() {
+                        picker.focus.focus(window);
+                    }
+                    self.torrent_picker = Some(picker);
+                    return Ok(None);
+                }
+                torrent::Event::StreamReady(stream) => stream,
+            };
+            let Some(Source::Torrent(input, file)) = &self.source else {
                 unreachable!("active BT source");
             };
             let resolved =
                 Source::Torrent(input.clone(), Some(stream.files[stream.selected].clone()));
             self.name = Some(resolved.label().into());
             if let Some(index) = self.queue.current
-                && let Source::Torrent(input, None) = &self.queue.items[index]
+                && file.is_none()
             {
-                debug_assert_eq!(stream.selected, 0);
-                let input = input.clone();
-                self.queue.items.splice(
-                    index..=index,
-                    stream
-                        .files
-                        .into_iter()
-                        .map(|file| Source::Torrent(input.clone(), Some(file))),
-                );
+                let selected = if matches!(self.queue.items[index], Source::Torrent(_, None)) {
+                    self.queue.items.splice(
+                        index..=index,
+                        stream
+                            .files
+                            .into_iter()
+                            .map(|file| Source::Torrent(input.clone(), Some(file))),
+                    );
+                    index + stream.selected
+                } else {
+                    self.queue.add(resolved.clone())
+                };
+                self.queue.current = Some(selected);
             }
             let start = if self.resume_torrent {
                 self.library.resume_position(&resolved)
@@ -561,10 +601,11 @@ impl Player {
             };
             self.source = Some(resolved);
             let engine = self.engine.as_ref().map_err(Clone::clone)?;
-            Media::open_torrent(engine.clone(), &stream.url, &self.library, start)
+            Media::open_torrent(engine.clone(), &stream.url, &self.library, start).map(Some)
         });
         match result {
-            Ok(media) => self.media = Some(media),
+            Ok(Some(media)) => self.media = Some(media),
+            Ok(None) => {}
             Err(error) => {
                 self.reset_media(window);
                 self.error = Some(error);
@@ -804,13 +845,22 @@ impl Player {
         };
         let redraw = std::mem::take(&mut self.redraw);
         let preview_only = scrubbing && local_preview;
-        let result = media.playback().and_then(|state| {
+        let result = (|| {
+            media.poll_events(0.0)?;
             let seek_result = if self.seek_committed {
                 media.take_seek_result()
             } else {
                 None
             };
-            let (width, height) = if scrubbing || self.seek_committed && seek_result.is_none() {
+            // Property reads can wait on the decoder during an exact seek.
+            let state = if self.seek_committed && self.path.is_some() && seek_result.is_none() {
+                self.playback
+            } else {
+                media.playback()
+            };
+            let (width, height) = if scrubbing
+                || self.seek_committed && (!self.actual_size || seek_result.is_none())
+            {
                 (960.0, 540.0)
             } else if self.actual_size {
                 (f64::INFINITY, f64::INFINITY)
@@ -823,7 +873,7 @@ impl Player {
                 media.render_frame(width, height, redraw || seek_result.is_some())?
             };
             Ok((state, frame, seek_result))
-        });
+        })();
         match result {
             Ok((state, frame, seek_result)) => {
                 let previous = std::mem::replace(&mut self.playback, state);
@@ -841,6 +891,7 @@ impl Player {
                     cx.notify();
                 }
                 if !previous.ready && state.ready {
+                    media.set_render_wakeup(self.render_wakeup.clone());
                     self.chapters = media.chapters();
                     self.audio_tracks = media.audio_tracks();
                     self.metadata = media.metadata();
@@ -857,8 +908,9 @@ impl Player {
                 if let Some(result) = seek_result {
                     self.seek_committed = false;
                     self.seek_preview = None;
-                    if let Err(error) = result {
-                        self.error = Some(error);
+                    match result {
+                        Ok(()) => self.redraw = state.video && !self.actual_size,
+                        Err(error) => self.error = Some(error),
                     }
                     self.request_preview();
                     cx.notify();
@@ -894,13 +946,16 @@ impl Player {
                 if scrubbing && !local_preview {
                     return Duration::from_millis(33);
                 }
-                if !state.ready
+                if self.redraw
+                    || !state.ready
                     || scrubbing
                     || self.seek_committed
                     || self.hover.is_some()
-                    || (state.video && !state.paused && !state.ended)
                 {
                     return Duration::from_millis(12);
+                }
+                if state.video && !state.paused && !state.ended {
+                    return Duration::from_millis(33);
                 }
             }
             Err(error) => {
@@ -974,13 +1029,17 @@ impl Player {
     }
 
     fn change_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
-        if self.slide.is_some() {
+        if self.slide.is_some() || self.muted {
             return;
         }
         let volume = volume.clamp(0.0, 100.0).round();
         if self.volume != volume && self.control(cx, |media| media.set_volume(volume)) {
             self.volume = volume;
         }
+    }
+
+    fn displayed_volume(&self) -> f64 {
+        if self.muted { 0.0 } else { self.volume }
     }
 
     fn mute(&mut self, cx: &mut Context<Self>) {
@@ -1156,7 +1215,10 @@ impl Player {
     }
 
     fn scrub_frame(&self) -> Option<&Arc<RenderImage>> {
-        (self.drag == Some(Slider::Progress) || self.seek_committed)
+        let (time, _) = self.thumbnail.as_ref()?;
+        let target = self.seek_preview?;
+        (self.drag == Some(Slider::Progress)
+            || self.seek_committed && (time.seconds - target).abs() <= 0.1)
             .then(|| self.thumbnail())
             .flatten()
     }
@@ -1181,6 +1243,7 @@ impl Player {
                     Ok(()) => {
                         self.seek_committed = true;
                         self.error = None;
+                        self.render_wakeup.notify_one();
                     }
                     Err(error) => {
                         self.seek_preview = None;
@@ -1202,8 +1265,9 @@ impl Player {
                 self.seek_preview.unwrap_or(self.playback.position) / duration
             }
             Slider::Progress => 0.0,
-            Slider::Volume => self.volume / 100.0,
+            Slider::Volume => self.displayed_volume() / 100.0,
         };
+        let interactive = enabled && (slider != Slider::Volume || !self.muted);
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measured = bounds.clone();
         let motion_bounds = bounds.clone();
@@ -1312,7 +1376,7 @@ impl Player {
                 .absolute()
                 .size_full(),
             )
-            .when(enabled, |this| {
+            .when(interactive, |this| {
                 this.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |player, event: &MouseDownEvent, _, cx| {
@@ -1509,7 +1573,7 @@ impl Player {
                                 .text_right()
                                 .text_sm()
                                 .text_color(rgb(MUTED))
-                                .child(format!("{}%", self.volume as u32)),
+                                .child(format!("{}%", self.displayed_volume() as u32)),
                         ),
                 )
                 .child(
@@ -1597,6 +1661,7 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
         let export_available = self.can_export_video();
+        let toolbar_visible = self.toolbar_visible && window.is_window_hovered();
         let label = self.name.clone().unwrap_or_default();
         let audio = self.playback.ready && (!self.playback.video || self.album_art);
         let title = self
@@ -1620,11 +1685,9 @@ impl Render for Player {
             .min_h_0()
             .overflow_hidden()
             .bg(rgb(STAGE))
-            .on_mouse_move(cx.listener(|player, _, _, cx| {
-                if !player.toolbar_visible {
-                    player.toolbar_visible = true;
-                    cx.notify();
-                }
+            .on_hover(cx.listener(|player, hovered: &bool, _, cx| {
+                player.toolbar_visible = *hovered;
+                cx.notify();
             }));
         let preview = self.scrub_frame();
         let stage = if audio {
@@ -1635,8 +1698,6 @@ impl Render for Player {
                 .items_center()
                 .gap_3()
                 .p_4()
-                .cursor_pointer()
-                .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx)))
                 .when_some(self.frame.clone(), |this, frame| {
                     this.child(
                         img(frame)
@@ -1676,18 +1737,15 @@ impl Render for Player {
                     )
                 })
         } else if let Some(frame) = preview.or(self.frame.as_ref()) {
-            stage
-                .cursor_pointer()
-                .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx)))
-                .child(video_image(
-                    frame.clone(),
-                    if self.slide.is_some() {
-                        AspectRatio::Original
-                    } else {
-                        self.library.aspect_ratio
-                    },
-                    self.actual_size && preview.is_none(),
-                ))
+            stage.child(video_image(
+                frame.clone(),
+                if self.slide.is_some() {
+                    AspectRatio::Original
+                } else {
+                    self.library.aspect_ratio
+                },
+                self.actual_size && preview.is_none(),
+            ))
         } else {
             let (symbol, heading, detail) = if let Some(error) = &self.error {
                 ("!", "无法播放", error.clone())
@@ -1742,9 +1800,45 @@ impl Render for Player {
                         .child(detail),
                 )
         };
-        let stage = stage.when_some(self.smart_caption(), |this, text| {
-            this.child(smart_subtitles::caption(text, false))
-        });
+        let stage = stage
+            .when_some(self.smart_caption(), |this, text| {
+                this.child(smart_subtitles::caption(text, false))
+            })
+            .when(audio || preview.is_some() || self.frame.is_some(), |this| {
+                this.child(
+                    div()
+                        .id("toggle-playback")
+                        .absolute()
+                        .inset_0()
+                        .when(toolbar_visible, |this| this.top(px(TOOLBAR_HEIGHT)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx))),
+                )
+            })
+            .when(toolbar_visible, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .h(px(TOOLBAR_HEIGHT))
+                        .px_3()
+                        .bg(rgb(SURFACE))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(label),
+                        )
+                        .child(self.top_toolbar(export_available)),
+                )
+            });
         let player = div()
             .id("player")
             .track_focus(&self.focus)
@@ -1867,58 +1961,22 @@ impl Render for Player {
             }))
             .child(
                 div()
-                    .id("playback-area")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .on_hover(cx.listener(|player, hovered: &bool, _, cx| {
-                        if !hovered && player.toolbar_visible {
-                            player.toolbar_visible = false;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(50.0))
-                            .flex_none()
-                            .px_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(label),
-                            )
-                            .when(self.toolbar_visible, |this| {
-                                this.child(self.top_toolbar(export_available))
-                            }),
-                    )
                     .when(
                         self.subtitles_open && self.playback.ready && self.slide.is_none(),
                         |this| this.child(self.subtitle_panel(cx)),
                     )
-                    .child(div().flex().flex_1().min_h_0().child(stage).when(
-                        self.sidebar_open,
-                        |this| {
-                            this.child(
-                                div()
-                                    .id("playback-sidebar")
-                                    .flex()
-                                    .on_hover(cx.listener(|player, hovered: &bool, _, cx| {
-                                        if *hovered && player.toolbar_visible {
-                                            player.toolbar_visible = false;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(self.sidebar(cx)),
-                            )
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(stage)
+                            .when(self.sidebar_open, |this| this.child(self.sidebar(cx))),
+                    ),
             )
             .when_some(self.jump_input.as_deref(), |this, input| {
                 this.child(self.jump_bar(input, cx))
@@ -1950,13 +2008,14 @@ impl Render for Player {
                 },
             )
             .child(self.controls(fullscreen, window.viewport_size().width < px(850.0), cx));
-        div()
-            .relative()
-            .size_full()
-            .child(player)
-            .when_some(self.links.as_ref(), |this, panel| {
-                this.child(self.link_panel(panel, cx))
+        let root = div().relative().size_full().child(player);
+        if let Some(input) = &self.links {
+            root.child(self.link_panel(input, cx))
+        } else {
+            root.when_some(self.torrent_picker.as_ref(), |this, picker| {
+                this.child(self.torrent_file_panel(picker, cx))
             })
+        }
     }
 }
 
