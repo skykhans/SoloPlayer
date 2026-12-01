@@ -95,7 +95,11 @@ impl Render for MiniPlayer {
             .player
             .read_with(cx, |player, _| {
                 (
-                    player.frame.clone().filter(|_| !player.album_art),
+                    player
+                        .scrub_frame()
+                        .or(player.frame.as_ref())
+                        .cloned()
+                        .filter(|_| !player.album_art),
                     player.playback,
                     player.smart_caption().map(str::to_owned),
                     player.library.aspect_ratio,

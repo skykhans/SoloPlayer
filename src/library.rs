@@ -31,9 +31,24 @@ impl Source {
         if text.starts_with("ed2k:") {
             return crate::ed2k::Link::parse(text).map(Self::Ed2k);
         }
+        let text = if text.starts_with("magnet:?xt=urn:btih:") && !text.contains('&') {
+            text.trim_end_matches(['，', '。', '；', '、'])
+        } else {
+            text
+        };
         let url = Url::parse(text).ok()?;
         match url.scheme() {
-            "magnet" => Some(Self::Torrent(crate::torrent::Input::Url(url), None)),
+            "magnet" => {
+                url.query_pairs()
+                    .filter(|(key, _)| key == "xt")
+                    .find_map(|(_, value)| {
+                        value
+                            .strip_prefix("urn:btih:")?
+                            .parse::<librqbit::dht::Id20>()
+                            .ok()
+                    })?;
+                Some(Self::Torrent(crate::torrent::Input::Url(url), None))
+            }
             "http" | "https" if url.has_host() && is_torrent(Path::new(url.path())) => {
                 Some(Self::Torrent(crate::torrent::Input::Url(url), None))
             }
@@ -311,6 +326,7 @@ impl AspectRatio {
 #[serde(default)]
 pub struct Library {
     pub history: Vec<HistoryEntry>,
+    pub pasted_links: Vec<String>,
     pub play_order: PlayOrder,
     pub volume: f64,
     pub muted: bool,
@@ -324,6 +340,7 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             history: Vec::new(),
+            pasted_links: Vec::new(),
             play_order: PlayOrder::default(),
             volume: 80.0,
             muted: false,

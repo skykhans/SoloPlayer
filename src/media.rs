@@ -251,6 +251,8 @@ impl Media {
             (c"audio", c"no"),
             (c"sub", c"no"),
             (c"sub-auto", c"no"),
+            (c"vd-lavc-threads", c"4"),
+            (c"vd-lavc-skiploopfilter", c"all"),
         ];
         for (name, value) in
             options
@@ -342,9 +344,9 @@ impl Media {
         Ok(reason)
     }
 
-    pub fn playback(&mut self) -> Result<Playback> {
+    pub fn poll_events(&mut self, timeout: f64) -> Result<()> {
+        let mut event = self.wait_event(timeout);
         loop {
-            let event = self.wait_event(0.0);
             match event.id {
                 EVENT_NONE => break,
                 EVENT_FILE_LOADED => self.ready = true,
@@ -360,7 +362,13 @@ impl Media {
                 }
                 _ => {}
             }
+            event = self.wait_event(0.0);
         }
+        Ok(())
+    }
+
+    pub fn playback(&mut self) -> Result<Playback> {
+        self.poll_events(0.0)?;
         if !self.ready {
             return Ok(Playback::default());
         }
@@ -621,10 +629,6 @@ impl Media {
 
     pub fn number(&self, property: &CStr) -> f64 {
         self.property(property, FORMAT_DOUBLE).unwrap_or(0.0)
-    }
-
-    pub fn frame(&mut self, max_width: f64, max_height: f64) -> Result<Option<VideoFrame>> {
-        self.render_frame(max_width, max_height, false)
     }
 
     pub fn render_frame(

@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod export;
+mod links;
 mod mini;
 mod online_subtitles;
 mod sidebar;
@@ -82,9 +83,9 @@ const OPEN_HINT: &str = if cfg!(target_os = "macos") {
     "打开文件 · Ctrl+O"
 };
 const LINK_HINT: &str = if cfg!(target_os = "macos") {
-    "播放剪贴板中的媒体、磁力或 eD2k 链接 · ⌘⇧O"
+    "打开链接 · ⌘⇧O"
 } else {
-    "播放剪贴板中的媒体、磁力或 eD2k 链接 · Ctrl+Shift+O"
+    "打开链接 · Ctrl+Shift+O"
 };
 const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const PREVIEW_WIDTH: f32 = 192.0;
@@ -144,6 +145,8 @@ pub struct Player {
     smart: smart_subtitles::SmartSubtitles,
     queue: Queue,
     sidebar_open: bool,
+    toolbar_visible: bool,
+    links: Option<gpui::Entity<links::LinkInput>>,
     page: Page,
     library: Library,
     saved_library: Library,
@@ -227,6 +230,8 @@ impl Player {
                 ..Queue::default()
             },
             sidebar_open: false,
+            toolbar_visible: false,
+            links: None,
             page: Page::Queue,
             saved_library: library.clone(),
             library,
@@ -648,20 +653,6 @@ impl Player {
         .detach();
     }
 
-    fn paste_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let source = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .and_then(|text| Source::from_link(&text));
-        if let Some(source) = source {
-            let index = self.queue.add(source);
-            self.play_item(index, true, window, cx);
-        } else {
-            self.notice = Some("请先复制有效的 HTTP、HTTPS、磁力或 eD2k 媒体链接".into());
-            cx.notify();
-        }
-    }
-
     fn paste_subtitle(&mut self, cx: &mut Context<Self>) {
         let url = cx
             .read_from_clipboard()
@@ -771,23 +762,34 @@ impl Player {
                 cx.notify();
             }
         }
-        if let Some((time, frame)) = self
-            .previews
-            .as_ref()
-            .and_then(|decoder| decoder.frames.try_iter().last())
-            && self.preview_time == Some(time)
+        if let Some((time, frame)) = self.previews.as_ref().and_then(PreviewDecoder::take_frame)
+            && self
+                .preview_time
+                .is_some_and(|target| target.rotation == time.rotation)
+            && self
+                .thumbnail
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != time)
         {
             if let Some((_, old)) = self.thumbnail.replace((time, render_image(frame))) {
                 let _ = window.drop_image(old);
             }
             cx.notify();
         }
+        if self.hover.is_none()
+            && !self.seek_committed
+            && let Some((_, old)) = self.thumbnail.take()
+        {
+            let _ = window.drop_image(old);
+        }
         if self.slide.is_some() {
             self.advance_slide(window, cx);
             return Duration::from_millis(60);
         }
         let scrubbing = self.drag == Some(Slider::Progress);
+        let local_preview = self.previews.is_some();
         if scrubbing
+            && !local_preview
             && let Some(position) = self.seek_preview
             && self.media.as_ref().is_some_and(|media| !media.seeking())
             && self.drag_seek.is_none_or(|(when, previous)| {
@@ -801,6 +803,7 @@ impl Player {
             return Duration::from_millis(100);
         };
         let redraw = std::mem::take(&mut self.redraw);
+        let preview_only = scrubbing && local_preview;
         let result = media.playback().and_then(|state| {
             let seek_result = if self.seek_committed {
                 media.take_seek_result()
@@ -814,7 +817,11 @@ impl Player {
             } else {
                 (1920.0, 1080.0)
             };
-            let frame = media.render_frame(width, height, redraw || seek_result.is_some())?;
+            let frame = if preview_only && !redraw {
+                None
+            } else {
+                media.render_frame(width, height, redraw || seek_result.is_some())?
+            };
             Ok((state, frame, seek_result))
         });
         match result {
@@ -840,6 +847,10 @@ impl Player {
                     self.album_art = media.audio_only();
                     if self.album_art || !media.has_video_track() {
                         self.close_mini(cx);
+                    } else if state.seekable
+                        && let (Ok(engine), Some(path)) = (&self.engine, &self.path)
+                    {
+                        self.previews = Some(PreviewDecoder::start(engine.clone(), path.clone()));
                     }
                     self.save_library();
                 }
@@ -849,6 +860,7 @@ impl Player {
                     if let Err(error) = result {
                         self.error = Some(error);
                     }
+                    self.request_preview();
                     cx.notify();
                 }
                 if !previous.ended && state.ended && !scrubbing && !self.seek_committed {
@@ -879,10 +891,11 @@ impl Player {
                 {
                     cx.notify();
                 }
-                if scrubbing {
+                if scrubbing && !local_preview {
                     return Duration::from_millis(33);
                 }
                 if !state.ready
+                    || scrubbing
                     || self.seek_committed
                     || self.hover.is_some()
                     || (state.video && !state.paused && !state.ended)
@@ -1113,23 +1126,39 @@ impl Player {
             return;
         }
         self.hover = target;
-        if let Some((seconds, _)) = target
-            && self.playback.video
-            && !self.album_art
-            && let (Ok(engine), Some(path), Some(media)) = (&self.engine, &self.path, &self.media)
-        {
-            let time = PreviewTime {
-                seconds: (seconds * 4.0).round() / 4.0,
-                rotation: media.rotation_offset(),
-            };
-            if self.preview_time != Some(time) {
-                self.previews
-                    .get_or_insert_with(|| PreviewDecoder::start(engine.clone(), path.clone()))
-                    .request(time);
-                self.preview_time = Some(time);
-            }
-        }
+        self.request_preview();
         cx.notify();
+    }
+
+    fn request_preview(&mut self) {
+        let time = if !self.seek_committed
+            && let Some((seconds, _)) = self.hover
+            && let Some(media) = &self.media
+        {
+            Some(PreviewTime {
+                seconds: (seconds * 10.0).round() / 10.0,
+                rotation: media.rotation_offset(),
+            })
+        } else {
+            None
+        };
+        if self.preview_time != time
+            && let Some(decoder) = &self.previews
+        {
+            decoder.request(time);
+            self.preview_time = time;
+        }
+    }
+
+    fn thumbnail(&self) -> Option<&Arc<RenderImage>> {
+        let (time, frame) = self.thumbnail.as_ref()?;
+        (self.media.as_ref()?.rotation_offset() == time.rotation).then_some(frame)
+    }
+
+    fn scrub_frame(&self) -> Option<&Arc<RenderImage>> {
+        (self.drag == Some(Slider::Progress) || self.seek_committed)
+            .then(|| self.thumbnail())
+            .flatten()
     }
 
     fn slide(&mut self, slider: Slider, value: f64, cx: &mut Context<Self>) {
@@ -1159,6 +1188,7 @@ impl Player {
                         self.error = Some(error);
                     }
                 }
+                self.request_preview();
                 cx.notify();
             }
         }
@@ -1306,10 +1336,6 @@ impl Player {
             .flex_1()
             .min_w_0()
             .when_some(self.hover, |this, (seconds, left)| {
-                let thumbnail = self
-                    .thumbnail
-                    .as_ref()
-                    .filter(|(time, _)| Some(*time) == self.preview_time);
                 this.child(
                     div()
                         .absolute()
@@ -1323,8 +1349,8 @@ impl Player {
                         .bg(rgb(SURFACE))
                         .when(self.playback.video && !self.album_art, |this| {
                             this.child(div().relative().h(px(106.0)).bg(rgb(STAGE)).when_some(
-                                thumbnail,
-                                |this, (_, frame)| {
+                                self.thumbnail(),
+                                |this, frame| {
                                     this.child(
                                         img(frame.clone())
                                             .absolute()
@@ -1593,7 +1619,14 @@ impl Render for Player {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(STAGE));
+            .bg(rgb(STAGE))
+            .on_mouse_move(cx.listener(|player, _, _, cx| {
+                if !player.toolbar_visible {
+                    player.toolbar_visible = true;
+                    cx.notify();
+                }
+            }));
+        let preview = self.scrub_frame();
         let stage = if audio {
             stage
                 .flex()
@@ -1642,7 +1675,7 @@ impl Render for Player {
                             .child(audio_detail),
                     )
                 })
-        } else if let Some(frame) = &self.frame {
+        } else if let Some(frame) = preview.or(self.frame.as_ref()) {
             stage
                 .cursor_pointer()
                 .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx)))
@@ -1653,7 +1686,7 @@ impl Render for Player {
                     } else {
                         self.library.aspect_ratio
                     },
-                    self.actual_size,
+                    self.actual_size && preview.is_none(),
                 ))
         } else {
             let (symbol, heading, detail) = if let Some(error) = &self.error {
@@ -1712,7 +1745,7 @@ impl Render for Player {
         let stage = stage.when_some(self.smart_caption(), |this, text| {
             this.child(smart_subtitles::caption(text, false))
         });
-        div()
+        let player = div()
             .id("player")
             .track_focus(&self.focus)
             .size_full()
@@ -1727,7 +1760,7 @@ impl Render for Player {
                 cx.listener(|player, _: &Open, window, cx| player.pick(Picker::Open, window, cx)),
             )
             .on_action(
-                cx.listener(|player, _: &OpenLink, window, cx| player.paste_media(window, cx)),
+                cx.listener(|player, _: &OpenLink, window, cx| player.open_links(window, cx)),
             )
             .on_action(cx.listener(|player, _: &OpenAlbum, window, cx| {
                 player.pick(Picker::Album, window, cx)
@@ -1834,128 +1867,58 @@ impl Render for Player {
             }))
             .child(
                 div()
+                    .id("playback-area")
                     .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(50.0))
-                    .px_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(label),
-                    )
-                    .child(action_button(
-                        "open-album",
-                        Icon::Album,
-                        "打开照片文件夹",
-                        OpenAlbum,
-                        true,
-                    ))
-                    .when(self.playback.ready && self.slide.is_none(), |this| {
-                        this.child(action_button(
-                            "subtitles",
-                            Icon::Subtitles,
-                            if self.subtitles_open {
-                                "收起字幕面板 · S"
-                            } else {
-                                "展开字幕面板 · S"
-                            },
-                            ShowSubtitles,
-                            ButtonState::selected(self.subtitles_open),
-                        ))
-                    })
-                    .when(
-                        self.frame.is_some() && self.playback.video && !self.album_art,
-                        |this| {
-                            this.when(self.slide.is_none(), |this| {
-                                this.child(self.rotation_buttons().gap_1())
-                            })
-                            .child(action_button(
-                                "snapshot",
-                                Icon::Camera,
-                                "保存截图 · C",
-                                Snapshot,
-                                self.frame.is_some(),
-                            ))
-                            .when(self.audio_export_source().is_some(), |this| {
-                                this.child(action_button(
-                                    "extract-audio",
-                                    Icon::ExportAudio,
-                                    "提取当前音轨为 WAV",
-                                    ExtractAudio,
-                                    self.export_state.is_none(),
-                                ))
-                            })
-                            .when(export_available, |this| {
-                                this.child(action_button(
-                                    "export-video",
-                                    Icon::ExportVideo,
-                                    "导出视频为 MP4",
-                                    ExportVideo,
-                                    ButtonState::selected(self.video_export.is_some()),
-                                ))
-                            })
-                            .child(action_button(
-                                "actual-size",
-                                Icon::ActualSize,
-                                if self.actual_size {
-                                    "适应窗口 · Z"
-                                } else {
-                                    "原始尺寸 · Z"
-                                },
-                                ActualSize,
-                                ButtonState::selected(self.actual_size),
-                            ))
-                            .when(self.slide.is_none(), |this| {
-                                this.child(action_button(
-                                    "mini-window",
-                                    Icon::PictureInPicture,
-                                    if self.mini.is_some() {
-                                        "关闭画中画 · I"
-                                    } else {
-                                        "打开画中画 · I"
-                                    },
-                                    PictureInPicture,
-                                    ButtonState::selected(self.mini.is_some()),
-                                ))
-                            })
-                        },
-                    )
-                    .child(action_button(
-                        "jump",
-                        Icon::Clock,
-                        "跳转到时间 · J",
-                        Jump,
-                        self.playback.duration > 0.0,
-                    ))
-                    .child(action_button(
-                        "side-panel",
-                        Icon::Sidebar,
-                        if self.sidebar_open {
-                            "收起侧边栏 · P"
-                        } else {
-                            "展开侧边栏 · P"
-                        },
-                        ShowSidebar,
-                        ButtonState::selected(self.sidebar_open),
-                    )),
-            )
-            .when(self.subtitles_open, |this| {
-                this.when(self.playback.ready && self.slide.is_none(), |this| {
-                    this.child(self.subtitle_panel(cx))
-                })
-            })
-            .child(
-                div()
-                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(stage)
-                    .when(self.sidebar_open, |this| this.child(self.sidebar(cx))),
+                    .on_hover(cx.listener(|player, hovered: &bool, _, cx| {
+                        if !hovered && player.toolbar_visible {
+                            player.toolbar_visible = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(50.0))
+                            .flex_none()
+                            .px_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(label),
+                            )
+                            .when(self.toolbar_visible, |this| {
+                                this.child(self.top_toolbar(export_available))
+                            }),
+                    )
+                    .when(
+                        self.subtitles_open && self.playback.ready && self.slide.is_none(),
+                        |this| this.child(self.subtitle_panel(cx)),
+                    )
+                    .child(div().flex().flex_1().min_h_0().child(stage).when(
+                        self.sidebar_open,
+                        |this| {
+                            this.child(
+                                div()
+                                    .id("playback-sidebar")
+                                    .flex()
+                                    .on_hover(cx.listener(|player, hovered: &bool, _, cx| {
+                                        if *hovered && player.toolbar_visible {
+                                            player.toolbar_visible = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(self.sidebar(cx)),
+                            )
+                        },
+                    )),
             )
             .when_some(self.jump_input.as_deref(), |this, input| {
                 this.child(self.jump_bar(input, cx))
@@ -1986,7 +1949,118 @@ impl Render for Player {
                     )
                 },
             )
-            .child(self.controls(fullscreen, window.viewport_size().width < px(850.0), cx))
+            .child(self.controls(fullscreen, window.viewport_size().width < px(850.0), cx));
+        div()
+            .relative()
+            .size_full()
+            .child(player)
+            .when_some(self.links.as_ref(), |this, panel| {
+                this.child(self.link_panel(panel, cx))
+            })
+    }
+}
+
+impl Player {
+    fn top_toolbar(&self, export_available: bool) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(action_button(
+                "open-album",
+                Icon::Album,
+                "打开照片文件夹",
+                OpenAlbum,
+                true,
+            ))
+            .when(self.playback.ready && self.slide.is_none(), |this| {
+                this.child(action_button(
+                    "subtitles",
+                    Icon::Subtitles,
+                    if self.subtitles_open {
+                        "收起字幕面板 · S"
+                    } else {
+                        "展开字幕面板 · S"
+                    },
+                    ShowSubtitles,
+                    ButtonState::selected(self.subtitles_open),
+                ))
+            })
+            .when(
+                self.frame.is_some() && self.playback.video && !self.album_art,
+                |this| {
+                    this.when(self.slide.is_none(), |this| {
+                        this.child(self.rotation_buttons().gap_1())
+                    })
+                    .child(action_button(
+                        "snapshot",
+                        Icon::Camera,
+                        "保存截图 · C",
+                        Snapshot,
+                        self.frame.is_some(),
+                    ))
+                    .when(self.audio_export_source().is_some(), |this| {
+                        this.child(action_button(
+                            "extract-audio",
+                            Icon::ExportAudio,
+                            "提取当前音轨为 WAV",
+                            ExtractAudio,
+                            self.export_state.is_none(),
+                        ))
+                    })
+                    .when(export_available, |this| {
+                        this.child(action_button(
+                            "export-video",
+                            Icon::ExportVideo,
+                            "导出视频为 MP4",
+                            ExportVideo,
+                            ButtonState::selected(self.video_export.is_some()),
+                        ))
+                    })
+                    .child(action_button(
+                        "actual-size",
+                        Icon::ActualSize,
+                        if self.actual_size {
+                            "适应窗口 · Z"
+                        } else {
+                            "原始尺寸 · Z"
+                        },
+                        ActualSize,
+                        ButtonState::selected(self.actual_size),
+                    ))
+                    .when(self.slide.is_none(), |this| {
+                        this.child(action_button(
+                            "mini-window",
+                            Icon::PictureInPicture,
+                            if self.mini.is_some() {
+                                "关闭画中画 · I"
+                            } else {
+                                "打开画中画 · I"
+                            },
+                            PictureInPicture,
+                            ButtonState::selected(self.mini.is_some()),
+                        ))
+                    })
+                },
+            )
+            .child(action_button(
+                "jump",
+                Icon::Clock,
+                "跳转到时间 · J",
+                Jump,
+                self.playback.duration > 0.0,
+            ))
+            .child(action_button(
+                "side-panel",
+                Icon::Sidebar,
+                if self.sidebar_open {
+                    "收起侧边栏 · P"
+                } else {
+                    "展开侧边栏 · P"
+                },
+                ShowSidebar,
+                ButtonState::selected(self.sidebar_open),
+            ))
     }
 }
 

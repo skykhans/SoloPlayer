@@ -111,7 +111,7 @@ fn main() {
                     name: "文件".into(),
                     items: vec![
                         MenuItem::action("打开文件…", Open),
-                        MenuItem::action("播放剪贴板链接", OpenLink),
+                        MenuItem::action("打开链接…", OpenLink),
                         MenuItem::action("打开照片文件夹…", OpenAlbum),
                         MenuItem::action("提取当前音轨为 WAV…", ExtractAudio),
                         MenuItem::action("导出视频为 MP4…", ExportVideo),
