@@ -127,14 +127,6 @@ pub enum Output {
 }
 
 impl Output {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Original => Self::Chinese,
-            Self::Chinese => Self::Bilingual,
-            Self::Bilingual => Self::Original,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Original => "原文",

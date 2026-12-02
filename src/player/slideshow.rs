@@ -4,7 +4,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, imageops};
 
 use super::*;
 
-const INTERVALS: [u64; 4] = [3, 5, 10, 15];
+pub(super) const INTERVALS: [u64; 4] = [3, 5, 10, 15];
 
 pub(super) struct Slide {
     pub(super) loading_notice_at: Option<Instant>,
@@ -78,7 +78,7 @@ impl Player {
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { decode(&path) })
+                .spawn(async move { decode(&path, None) })
                 .await;
             let _ = view.update_in(cx, |player, window, cx| {
                 if player.media_generation != generation {
@@ -204,60 +204,49 @@ impl Player {
         cx.notify();
     }
 
-    pub(super) fn slide_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let hint = format!("切换照片停留时间 · 当前 {} 秒", self.slide_seconds);
+    pub(super) fn slide_position(&self) -> Option<gpui::Div> {
         let total = self
             .queue
             .items
             .iter()
             .filter(|source| source.is_photo())
             .count();
-        let position = self.queue.current.map(|index| {
-            self.queue.items[..=index]
+        self.queue.current.map(|index| {
+            let position = self.queue.items[..=index]
                 .iter()
                 .filter(|source| source.is_photo())
-                .count()
-        });
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_sm()
-            .text_color(rgb(MUTED))
-            .when_some(position, |this, position| {
-                this.child(format!("{position} / {total}"))
-            })
-            .child(
-                icon_button("slide-interval", Icon::Clock, hint, true)
-                    .text_color(rgb(TEXT))
-                    .child(format!("{}s", self.slide_seconds))
-                    .w(px(64.0))
-                    .gap_1()
-                    .on_click(cx.listener(|player, _, _, cx| {
-                        let index = INTERVALS
-                            .iter()
-                            .position(|&seconds| seconds == player.slide_seconds)
-                            .expect("slide interval");
-                        player.slide_seconds = INTERVALS[(index + 1) % INTERVALS.len()];
-                        if let Some(slide) = &mut player.slide {
-                            slide.remaining = Duration::from_secs(player.slide_seconds);
-                            if slide.deadline.is_some() {
-                                slide.deadline = Some(Instant::now() + slide.remaining);
-                            }
-                        }
-                        cx.notify();
-                    })),
-            )
+                .count();
+            div()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(format!("{position} / {total}"))
+        })
+    }
+
+    pub(super) fn set_slide_seconds(&mut self, seconds: u64) {
+        self.slide_seconds = seconds;
+        if let Some(slide) = &mut self.slide {
+            slide.remaining = Duration::from_secs(seconds);
+            if slide.deadline.is_some() {
+                slide.deadline = Some(Instant::now() + slide.remaining);
+            }
+        }
     }
 }
 
-fn decode(path: &Path) -> image::ImageResult<VideoFrame> {
+pub(super) fn decode(
+    path: &Path,
+    thumbnail_size: Option<(u32, u32)>,
+) -> image::ImageResult<VideoFrame> {
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()?;
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
+    if let Some((width, height)) = thumbnail_size {
+        image = image.thumbnail(width, height);
+    }
     let pixels = image.into_rgba8();
     let (width, height) = pixels.dimensions();
     let mut bgra = pixels.into_raw();

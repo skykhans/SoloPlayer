@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak, mpsc},
     thread,
     time::{Duration, Instant},
@@ -94,13 +94,7 @@ fn decode_previews(
         if rotation != 0 {
             media.rotate(Some(rotation))?;
         }
-        let duration = media.playback().duration;
-        media.commit_seek(time.seconds.min((duration - 0.001).max(0.0)))?;
-        let mut result = None;
-        if wait_for_frame(&mut media, active, |media| {
-            result = media.take_seek_result();
-            result.is_some()
-        })? && result.is_some_and(|result| result.is_ok())
+        if seek_frame(&mut media, time.seconds, active)?
             && let Some(frame) = media.render_frame(width, height, true)?
             && let Some(state) = shared.upgrade()
         {
@@ -115,6 +109,33 @@ fn decode_previews(
         }
     }
     Ok(())
+}
+
+pub fn file_thumbnail(engine: Arc<Mpv>, path: &Path) -> Result<Option<VideoFrame>, String> {
+    let mut media = Media::open_preview(engine, path)?;
+    let (width, height) = PREVIEW_SIZE;
+    if !wait_for_frame(&mut media, || true, |media| media.restart_count > 0)? {
+        return Ok(None);
+    }
+    let playback = media.playback();
+    if playback.seekable && !media.audio_only() && playback.duration > 0.0 {
+        let seconds = (playback.duration * 0.1).min(15.0);
+        if !seek_frame(&mut media, seconds, || true)? {
+            return Ok(None);
+        }
+    }
+    media.render_frame(width, height, true)
+}
+
+fn seek_frame(media: &mut Media, seconds: f64, active: impl Fn() -> bool) -> Result<bool, String> {
+    let duration = media.playback().duration;
+    media.commit_seek(seconds.min((duration - 0.001).max(0.0)))?;
+    let mut result = None;
+    wait_for_frame(media, active, |media| {
+        result = media.take_seek_result();
+        result.is_some()
+    })?;
+    Ok(result.is_some_and(|result| result.is_ok()))
 }
 
 fn wait_for_frame(

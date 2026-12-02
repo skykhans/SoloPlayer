@@ -19,15 +19,12 @@ impl Player {
             self.actual_size = true;
             if !window.is_fullscreen() && !window.is_maximized() {
                 let viewport = window.viewport_size();
-                let stage = self.stage_size.get();
+                let stage = self.stage_bounds.get().size;
                 let dimensions = self.media.as_ref().and_then(Media::video_size).map_or_else(
                     || frame.size(0).map(|edge| px(u32::from(edge) as f32)),
                     |(width, height)| size(px(width as f32), px(height as f32)),
                 );
-                let extra = size(
-                    viewport.width - stage.width,
-                    viewport.height - stage.height + px(TOOLBAR_HEIGHT),
-                );
+                let extra = size(viewport.width - stage.width, viewport.height - stage.height);
                 self.previous_viewport = Some(viewport);
                 resize_window(window, cx, false, move |available| {
                     let scale = ((available.width - extra.width) / dimensions.width)

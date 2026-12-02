@@ -198,16 +198,6 @@ impl PlayOrder {
     pub fn wraps(self) -> bool {
         matches!(self, Self::RepeatAll | Self::Shuffle)
     }
-
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::InOrder => Self::Single,
-            Self::Single => Self::RepeatOne,
-            Self::RepeatOne => Self::RepeatAll,
-            Self::RepeatAll => Self::Shuffle,
-            Self::Shuffle => Self::InOrder,
-        }
-    }
 }
 
 #[derive(Default)]

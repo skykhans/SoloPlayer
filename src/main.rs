@@ -98,7 +98,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         {
             use gpui::{Menu, MenuItem};
-            use player::{ExportVideo, ExtractAudio, OpenAlbum, ResetRotation, ToggleTopmost};
+            use player::{ExportVideo, ExtractAudio, OpenPhotos, ResetRotation, ToggleTopmost};
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![
@@ -111,7 +111,7 @@ fn main() {
                     items: vec![
                         MenuItem::action("打开文件…", Open),
                         MenuItem::action("打开链接…", OpenLink),
-                        MenuItem::action("打开照片文件夹…", OpenAlbum),
+                        MenuItem::action("打开图片…", OpenPhotos),
                         MenuItem::action("提取当前音轨为 WAV…", ExtractAudio),
                         MenuItem::action("导出视频为 MP4…", ExportVideo),
                     ],

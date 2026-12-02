@@ -1,4 +1,6 @@
-use gpui::{App, InteractiveElement, StatefulInteractiveElement, Window};
+use std::collections::VecDeque;
+
+use gpui::{App, InteractiveElement, StatefulInteractiveElement, Window, uniform_list};
 
 use super::*;
 
@@ -9,7 +11,6 @@ pub(super) enum Page {
     Audio,
     Chapters,
     Info,
-    Settings,
 }
 
 impl Page {
@@ -20,12 +21,50 @@ impl Page {
             Self::Audio => (Icon::Audio, "音轨"),
             Self::Chapters => (Icon::Chapters, "章节"),
             Self::Info => (Icon::Info, "媒体信息"),
-            Self::Settings => (Icon::Settings, "设置"),
         }
     }
 }
 
-struct QueueDrag(Source);
+const THUMBNAIL_SIZE: (u32, u32) = (320, 180);
+const THUMBNAIL_CACHE_SIZE: usize = 64;
+
+#[derive(Default)]
+pub(super) struct Thumbnails {
+    entries: VecDeque<(Source, Option<Arc<RenderImage>>)>,
+    loading: bool,
+}
+
+impl Thumbnails {
+    fn image(&mut self, source: &Source) -> Option<Arc<RenderImage>> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(key, _)| key.same_media(source))?;
+        let entry = self.entries.remove(index)?;
+        let image = entry.1.clone();
+        self.entries.push_back(entry);
+        image
+    }
+
+    fn contains(&self, source: &Source) -> bool {
+        self.entries.iter().any(|(key, _)| key.same_media(source))
+    }
+
+    fn insert(&mut self, source: Source, image: Option<Arc<RenderImage>>, window: &mut Window) {
+        if self.entries.len() == THUMBNAIL_CACHE_SIZE
+            && let Some((_, Some(old))) = self.entries.pop_front()
+        {
+            let _ = window.drop_image(old);
+        }
+        self.entries.push_back((source, image));
+    }
+}
+
+#[derive(Clone)]
+struct QueueDrag {
+    source: Source,
+    image: Option<Arc<RenderImage>>,
+}
 
 impl Render for QueueDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -34,7 +73,7 @@ impl Render for QueueDrag {
             .rounded_md()
             .bg(rgb(SELECTED))
             .shadow_md()
-            .child(row_label(self.0.label(), None))
+            .child(thumbnail(self.image.clone(), &self.source))
     }
 }
 
@@ -42,7 +81,7 @@ impl Player {
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, title) = self.page.details();
         div()
-            .w(px(270.0))
+            .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .min_h_0()
             .flex()
@@ -58,7 +97,6 @@ impl Player {
                         Page::Audio,
                         Page::Chapters,
                         Page::Info,
-                        Page::Settings,
                     ]
                     .into_iter()
                     .enumerate()
@@ -110,29 +148,21 @@ impl Player {
                         _ => div(),
                     }),
             )
-            .child(
+            .child(if matches!(self.page, Page::Queue | Page::History) {
+                self.thumbnail_list(cx).into_any_element()
+            } else {
                 div()
                     .id(("sidebar-rows", self.page as usize))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_3()
-                    .child(match self.page {
-                        Page::Queue => self.queue_rows(cx),
-                        Page::History => self.history_rows(cx),
-                        _ => self.media_rows(cx),
-                    }),
-            )
+                    .child(self.media_rows(cx))
+                    .into_any_element()
+            })
     }
 
     fn queue_actions(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let (order_icon, order_name) = match self.queue.order {
-            PlayOrder::InOrder => (Icon::List, "顺序播放"),
-            PlayOrder::Single => (Icon::PlayOnce, "单项播放"),
-            PlayOrder::RepeatOne => (Icon::RepeatOne, "单项循环"),
-            PlayOrder::RepeatAll => (Icon::Repeat, "列表循环"),
-            PlayOrder::Shuffle => (Icon::Shuffle, "随机播放"),
-        };
         div().flex().children([
             panel_button(
                 "queue-add",
@@ -151,16 +181,6 @@ impl Player {
                 |player, window, cx| player.pick(Picker::Folder, window, cx),
             ),
             panel_button(
-                "queue-order",
-                order_icon,
-                format!("当前：{order_name} · 点击切换播放模式"),
-                ButtonState::selected(self.queue.order != PlayOrder::InOrder),
-                cx,
-                |player, _, cx| {
-                    player.set_play_order(player.queue.order.cycle(), cx);
-                },
-            ),
-            panel_button(
                 "queue-clear",
                 Icon::Trash,
                 "清空播放列表",
@@ -175,122 +195,279 @@ impl Player {
         ])
     }
 
-    fn queue_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn thumbnail_list(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let page = self.page;
+        let (count, empty_message) = if page == Page::Queue {
+            (self.queue.items.len(), "打开媒体或拖放文件到窗口")
+        } else {
+            (self.library.history.len(), "已播放的媒体会出现在这里")
+        };
         div()
-            .when(self.queue.items.is_empty(), |this| {
-                this.child(empty("打开媒体或拖放文件到窗口"))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .p_3()
+            .when_some(
+                self.library_error.clone().filter(|_| page == Page::History),
+                |this, error| this.child(empty(error)),
+            )
+            .when(count == 0, |this| this.child(empty(empty_message)))
+            .when(count > 0, |this| {
+                this.child(
+                    uniform_list(
+                        ("thumbnail-list", page as usize),
+                        count,
+                        cx.processor(move |player, range: std::ops::Range<usize>, window, cx| {
+                            range
+                                .map(|index| {
+                                    let source = if page == Page::Queue {
+                                        player.queue.items[index].clone()
+                                    } else {
+                                        player.library.history[index].source.clone()
+                                    };
+                                    player.load_thumbnail(&source, window, cx);
+                                    let image = player.thumbnails.image(&source);
+                                    let card = if page == Page::Queue {
+                                        player.queue_card(index, source, image, cx)
+                                    } else {
+                                        player.history_card(index, source, image, true, cx)
+                                    };
+                                    div().w_full().pb_2().child(card)
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0(),
+                )
             })
-            .children(self.queue.items.iter().enumerate().map(|(index, entry)| {
-                let current = self.queue.current == Some(index);
-                let target = entry.clone();
-                row(("queue-row", index), current)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |player, _, window, cx| {
-                        player.play_item(index, true, window, cx);
-                    }))
-                    .when(self.queue.items.len() > 1, |this| {
-                        this.on_drag(QueueDrag(entry.clone()), |drag, _, _, cx| {
-                            cx.new(|_| QueueDrag(drag.0.clone()))
-                        })
-                        .drag_over::<QueueDrag>(move |style, drag, _, _| {
-                            if drag.0.same_media(&target) {
-                                style
-                            } else {
-                                style.bg(rgb(SELECTED)).border_1().border_color(rgb(ACCENT))
-                            }
-                        })
-                        .on_drop(cx.listener(
-                            move |player, drag: &QueueDrag, _, cx| {
-                                if let Some(from) = player
-                                    .queue
-                                    .items
-                                    .iter()
-                                    .position(|item| item.same_media(&drag.0))
-                                    && from != index
-                                {
-                                    player.queue.move_item(from, index);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    })
-                    .child(row_label(
-                        entry.label(),
-                        current.then(|| "当前媒体".to_owned()),
-                    ))
-                    .child(panel_button(
-                        ("queue-remove", index),
-                        Icon::Trash,
-                        "移出播放列表",
-                        true,
-                        cx,
-                        move |player, _, cx| {
-                            player.queue.remove(index);
-                            cx.notify();
-                        },
-                    ))
-            }))
     }
 
-    fn history_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn home(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let count = self.library.history.len().min(4);
         div()
-            .when_some(self.library_error.clone(), |this, error| {
-                this.child(empty(error))
+            .relative()
+            .w_full()
+            .max_w(px(720.0))
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(div().flex().flex_wrap().justify_center().gap_3().children([
+                home_button("home-open", Icon::Folder, "打开文件", Open),
+                home_button("home-photos", Icon::Album, "打开图片", OpenPhotos),
+                home_button("home-link", Icon::Link, "打开链接", OpenLink),
+            ]))
+            .when(count > 0, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().font_weight(FontWeight::MEDIUM).child("最近播放"))
+                        .child(
+                            button("home-more", ButtonState::Default)
+                                .child("更多")
+                                .on_click(cx.listener(|player, _, _, cx| {
+                                    player.page = Page::History;
+                                    player.sidebar_open = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().flex().gap_2().children((0..count).map(|index| {
+                    let source = self.library.history[index].source.clone();
+                    self.load_thumbnail(&source, window, cx);
+                    let image = self.thumbnails.image(&source);
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(px(174.0))
+                        .child(self.history_card(index, source, image, false, cx))
+                })))
             })
-            .when(self.library.history.is_empty(), |this| {
-                this.child(empty("已播放的媒体会出现在这里"))
-            })
-            .children(
-                self.library
-                    .history
-                    .iter()
-                    .enumerate()
-                    .map(|(index, entry)| {
-                        let source = entry.source.clone();
-                        let remove = entry.source.clone();
-                        row(
-                            ("history-row", index),
-                            self.source
-                                .as_ref()
-                                .is_some_and(|source| source.same_history_entry(&entry.source)),
-                        )
-                        .cursor_pointer()
-                        .tooltip(|_, cx| {
-                            cx.new(|_| Tooltip("单击继续播放 · Shift + 单击从头播放".into()))
-                                .into()
+    }
+
+    fn load_thumbnail(&mut self, source: &Source, window: &Window, cx: &mut Context<Self>) {
+        if self.thumbnails.loading || self.thumbnails.contains(source) {
+            return;
+        }
+        let Source::File(path) = source else { return };
+        let path = path.clone();
+        let source = source.clone();
+        let engine = self.engine.as_ref().ok().cloned();
+        self.thumbnails.loading = true;
+        cx.spawn_in(window, async move |view, cx| {
+            let image = cx
+                .background_executor()
+                .spawn(async move {
+                    let frame = if is_photo(&path) {
+                        slideshow::decode(&path, Some(THUMBNAIL_SIZE)).ok()
+                    } else {
+                        engine.and_then(|engine| {
+                            crate::preview::file_thumbnail(engine, &path).ok().flatten()
                         })
-                        .on_click(cx.listener(
-                            move |player, event: &gpui::ClickEvent, window, cx| {
-                                player.play_history(&source, !event.modifiers().shift, window, cx);
-                            },
-                        ))
-                        .child(row_label(
-                            entry.source.label(),
-                            (!entry.source.is_photo()).then(|| {
-                                format!("{} / {}", clock(entry.seconds), clock(entry.duration))
-                            }),
-                        ))
-                        .child(panel_button(
-                            ("history-remove", index),
-                            Icon::Trash,
-                            "删除此记录",
-                            true,
-                            cx,
-                            move |player, _, cx| {
-                                if player
-                                    .source
-                                    .as_ref()
-                                    .is_some_and(|source| source.same_history_entry(&remove))
-                                {
-                                    player.track_history = false;
-                                }
-                                player.library.remove_history(&remove);
-                                player.save_library();
-                                cx.notify();
-                            },
-                        ))
-                    }),
+                    };
+                    frame.map(render_image)
+                })
+                .await;
+            let _ = view.update_in(cx, |player, window, cx| {
+                player.thumbnails.loading = false;
+                player.thumbnails.insert(source, image, window);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn capture_stream_thumbnail(&mut self, frame: &VideoFrame, window: &mut Window) {
+        if let Some(source) = &self.source
+            && !matches!(source, Source::File(_))
+            && !self.thumbnails.contains(source)
+        {
+            let pixels = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+                frame.width,
+                frame.height,
+                frame.bgra.as_slice(),
             )
+            .expect("packed BGRA frame");
+            let (width, height) = THUMBNAIL_SIZE;
+            let scale = (f64::from(width) / f64::from(frame.width))
+                .min(f64::from(height) / f64::from(frame.height))
+                .min(1.0);
+            let width = (f64::from(frame.width) * scale).round().max(1.0) as u32;
+            let height = (f64::from(frame.height) * scale).round().max(1.0) as u32;
+            let pixels = image::imageops::resize(
+                &pixels,
+                width,
+                height,
+                image::imageops::FilterType::Nearest,
+            );
+            let image = render_image(VideoFrame {
+                width,
+                height,
+                bgra: pixels.into_raw(),
+            });
+            self.thumbnails.insert(source.clone(), Some(image), window);
+        }
+    }
+
+    fn queue_card(
+        &self,
+        index: usize,
+        source: Source,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let target = source.clone();
+        let label = source.label();
+        thumbnail_card(("queue-row", index), self.queue.current == Some(index))
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone().into())).into())
+            .on_click(cx.listener(move |player, _, window, cx| {
+                player.play_item(index, true, window, cx);
+            }))
+            .when(self.queue.items.len() > 1, |this| {
+                this.on_drag(
+                    QueueDrag {
+                        source: source.clone(),
+                        image: image.clone(),
+                    },
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+                .drag_over::<QueueDrag>(move |style, drag, _, _| {
+                    if drag.source.same_media(&target) {
+                        style
+                    } else {
+                        style.border_color(rgb(ACCENT))
+                    }
+                })
+                .on_drop(cx.listener(move |player, drag: &QueueDrag, _, cx| {
+                    if let Some(from) = player
+                        .queue
+                        .items
+                        .iter()
+                        .position(|item| item.same_media(&drag.source))
+                        && from != index
+                    {
+                        player.queue.move_item(from, index);
+                        cx.notify();
+                    }
+                }))
+            })
+            .child(thumbnail(image, &source))
+            .child(card_remove(
+                ("queue-remove", index),
+                "移出播放列表",
+                cx,
+                move |player, _, cx| {
+                    player.queue.remove(index);
+                    cx.notify();
+                },
+            ))
+    }
+
+    fn history_card(
+        &self,
+        index: usize,
+        source: Source,
+        image: Option<Arc<RenderImage>>,
+        manage: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let entry = &self.library.history[index];
+        let label = format!("{} · 单击继续播放 · Shift + 单击从头播放", source.label());
+        let remove = source.clone();
+        let play = source.clone();
+        thumbnail_card(
+            ("history-row", index),
+            self.source
+                .as_ref()
+                .is_some_and(|current| current.same_history_entry(&source)),
+        )
+        .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone().into())).into())
+        .on_click(
+            cx.listener(move |player, event: &gpui::ClickEvent, window, cx| {
+                player.play_history(&play, !event.modifiers().shift, window, cx);
+            }),
+        )
+        .child(thumbnail(image, &source))
+        .when(!source.is_photo() && entry.duration > 0.0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .bottom_1()
+                    .right_1()
+                    .rounded_sm()
+                    .px_1()
+                    .bg(rgb(STAGE))
+                    .text_xs()
+                    .text_color(rgb(TEXT))
+                    .child(format!(
+                        "{} / {}",
+                        clock(entry.seconds),
+                        clock(entry.duration)
+                    )),
+            )
+        })
+        .when(manage, |this| {
+            this.child(card_remove(
+                ("history-remove", index),
+                "删除此记录",
+                cx,
+                move |player, _, cx| {
+                    if player
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.same_history_entry(&remove))
+                    {
+                        player.track_history = false;
+                    }
+                    player.library.remove_history(&remove);
+                    player.save_library();
+                    cx.notify();
+                },
+            ))
+        })
     }
 
     fn play_history(
@@ -402,116 +579,26 @@ impl Player {
                         }),
                     )
             }
-            Page::Settings => self.settings(cx),
             _ => unreachable!(),
         }
     }
+}
 
-    fn settings(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let language = match self.library.subtitle_language.as_str() {
-            "zh,zho,chi" => "中文",
-            "en,eng" => "英语",
-            "ja,jpn" => "日语",
-            _ => "自动",
-        };
-        let aspect_ratios = [
-            (AspectRatio::Original, "原始"),
-            (AspectRatio::Wide, "16:9"),
-            (AspectRatio::Standard, "4:3"),
-            (AspectRatio::Square, "1:1"),
-            (AspectRatio::Ultrawide, "21:9"),
-        ];
-        let mut rows = div()
-            .child(
-                div().child(row_label("画面比例", None)).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(aspect_ratios.into_iter().map(|(ratio, label)| {
-                            button(
-                                ("aspect-ratio", ratio as usize),
-                                ButtonState::selected(self.library.aspect_ratio == ratio),
-                            )
-                            .child(label)
-                            .on_click(cx.listener(
-                                move |player, _, window, cx| {
-                                    player.library.aspect_ratio = ratio;
-                                    if player.slide.is_none() {
-                                        player.leave_actual_size(window, cx);
-                                    }
-                                    player.save_library();
-                                    cx.notify();
-                                },
-                            ))
-                        })),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(row_label("首选字幕语言", Some(language.into())))
-                    .child(panel_button(
-                        "subtitle-language",
-                        Icon::Repeat,
-                        "切换首选语言",
-                        true,
-                        cx,
-                        |player, _, cx| {
-                            let next = match player.library.subtitle_language.as_str() {
-                                "" => "zh,zho,chi",
-                                "zh,zho,chi" => "en,eng",
-                                "en,eng" => "ja,jpn",
-                                _ => "",
-                            };
-                            if player.control(cx, |media| media.set_subtitle_language(next)) {
-                                player.library.subtitle_language = next.into();
-                                player.save_library();
-                            }
-                        },
-                    )),
-            );
-        for (index, (label, property, step, multiplier, unit)) in [
-            ("字幕大小", c"sub-scale", 0.1, 100.0, "%"),
-            ("字幕位置", c"sub-pos", 5.0, 1.0, "%"),
-            ("字幕延迟", c"sub-delay", 0.1, 1000.0, " ms"),
-            ("音频延迟", c"audio-delay", 0.1, 1000.0, " ms"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let allowed = self.playback.ready && (self.playback.video || index == 3);
-            let value = self
-                .media
-                .as_ref()
-                .filter(|_| allowed)
-                .map(|media| format!("{:.0}{unit}", media.number(property) * multiplier));
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(row_label(label, value))
-                    .child(panel_button(
-                        ("setting-less", index),
-                        Icon::Minus,
-                        format!("减小{label}"),
-                        allowed,
-                        cx,
-                        move |player, _, cx| player.adjust(property, -step, cx),
-                    ))
-                    .child(panel_button(
-                        ("setting-more", index),
-                        Icon::Plus,
-                        format!("增大{label}"),
-                        allowed,
-                        cx,
-                        move |player, _, cx| player.adjust(property, step, cx),
-                    )),
-            );
-        }
-        rows
-    }
+fn home_button(
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    action: impl Action,
+) -> gpui::Stateful<gpui::Div> {
+    button(id, ButtonState::Default)
+        .h(px(48.0))
+        .px_4()
+        .gap_2()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(icon.element(TEXT))
+        .child(label)
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
 pub(super) fn panel_button(
@@ -530,6 +617,67 @@ pub(super) fn panel_button(
             action(player, window, cx);
         }))
     })
+}
+
+fn thumbnail_card(id: impl Into<ElementId>, selected: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .rounded_md()
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(if selected { ACCENT } else { BORDER }))
+        .hover(|style| style.border_color(rgb(ACCENT)))
+        .cursor_pointer()
+}
+
+fn thumbnail(image: Option<Arc<RenderImage>>, source: &Source) -> gpui::Div {
+    let icon = match source {
+        Source::File(_) if source.is_photo() => Icon::Album,
+        Source::File(path)
+            if matches!(
+                path.extension()
+                    .and_then(|suffix| suffix.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("mp3" | "aac" | "m4a" | "flac" | "wav" | "ogg" | "opus" | "aiff" | "wma")
+            ) =>
+        {
+            Icon::Audio
+        }
+        Source::File(_) => Icon::Play,
+        _ => Icon::Link,
+    };
+    div()
+        .w_full()
+        .h(px(136.0))
+        .bg(rgb(STAGE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(match image {
+            Some(frame) => img(frame)
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => icon.element(MUTED).size(px(26.0)).into_any_element(),
+        })
+}
+
+fn card_remove(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    cx: &mut Context<Player>,
+    action: impl Fn(&mut Player, &mut Window, &mut Context<Player>) + 'static,
+) -> gpui::Div {
+    div()
+        .absolute()
+        .top_1()
+        .right_1()
+        .rounded_md()
+        .bg(rgb(STAGE))
+        .child(panel_button(id, Icon::Trash, label, true, cx, action))
 }
 
 fn empty(detail: impl Into<SharedString>) -> gpui::Div {

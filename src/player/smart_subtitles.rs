@@ -3,9 +3,9 @@ use crate::speech::{self, Cue, Generated, Job, Scope, WhisperServer};
 
 #[derive(Default)]
 pub(super) struct SmartSubtitles {
-    language: usize,
-    output: speech::Output,
-    translation: speech::Translation,
+    pub(super) language: usize,
+    pub(super) output: speech::Output,
+    pub(super) translation: speech::Translation,
     whisper: Option<WhisperServer>,
     live: bool,
     loading: Option<Job>,
@@ -182,14 +182,6 @@ impl Player {
             && !busy
             && !self.online_subtitles.busy()
             && !matches!(self.subtitle_status, SubtitleStatus::Loading);
-        let language = speech::LANGUAGES[self.smart.language].1;
-        let output = self.smart.output.label();
-        let backend = self.smart.translation.label();
-        let config = if self.smart.output == speech::Output::Original {
-            format!("{language} · {output}")
-        } else {
-            format!("{language} · {output} · {backend}")
-        };
         let status = if let Some(error) = &self.smart.error {
             Some(error.as_str())
         } else if busy && !self.smart.live {
@@ -212,45 +204,6 @@ impl Player {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .child(panel_button(
-                        "speech-language",
-                        Icon::Audio,
-                        format!("切换识别语言 · {language}"),
-                        !busy,
-                        cx,
-                        |player, _, cx| {
-                            player.smart.language =
-                                (player.smart.language + 1) % speech::LANGUAGES.len();
-                            cx.notify();
-                        },
-                    ))
-                    .child(panel_button(
-                        "speech-output",
-                        Icon::Translate,
-                        format!("切换字幕输出 · {output}"),
-                        !busy,
-                        cx,
-                        |player, _, cx| {
-                            player.smart.output = player.smart.output.next();
-                            cx.notify();
-                        },
-                    ))
-                    .when(self.smart.output != speech::Output::Original, |this| {
-                        this.child(panel_button(
-                            "speech-backend",
-                            Icon::Settings,
-                            format!("切换翻译引擎 · {backend}"),
-                            !busy,
-                            cx,
-                            |player, _, cx| {
-                                player.smart.translation = match player.smart.translation {
-                                    speech::Translation::Ollama => speech::Translation::DeepSeek,
-                                    speech::Translation::DeepSeek => speech::Translation::Ollama,
-                                };
-                                cx.notify();
-                            },
-                        ))
-                    })
                     .child(panel_button(
                         "speech-batch",
                         Icon::CaptionFile,
@@ -279,8 +232,7 @@ impl Player {
                                 cx.notify();
                             },
                         ))
-                    })
-                    .child(div().px_2().text_sm().text_color(rgb(MUTED)).child(config)),
+                    }),
             )
             .when_some(status, |this, status| {
                 this.child(
