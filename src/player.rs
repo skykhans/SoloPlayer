@@ -10,7 +10,8 @@ use gpui::{
     Action, Bounds, Context, DevicePixels, DispatchPhase, ElementId, ExternalPaths, FocusHandle,
     FontWeight, FutureExt, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, SharedString, Size,
-    Window, actions, canvas, div, fill, http_client::Url, img, point, prelude::*, px, rgb, size,
+    Window, actions, canvas, div, fill, http_client::Url, img, point, prelude::*, px, rgb, rgba,
+    size,
 };
 use image::{Frame, RgbaImage};
 use tokio::sync::Notify;
@@ -85,6 +86,8 @@ const SELECTED: u32 = 0x35291f;
 const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const PREVIEW_WIDTH: f32 = 192.0;
 const TOOLBAR_HEIGHT: f32 = 50.0;
+const WINDOW_BUTTON_SIZE: f32 = 32.0;
+const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_BUTTON_SIZE * 3.0 + 8.0 + 24.0;
 const SIDEBAR_WIDTH: f32 = 270.0;
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 540.0;
 pub(crate) const MIN_WINDOW_HEIGHT: f32 = 360.0;
@@ -289,16 +292,11 @@ impl Player {
             async {}
         })
         .detach();
+        #[cfg(target_os = "macos")]
+        tools::hide_window_buttons(window);
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = view.update(cx, |player, cx| {
-                player.capture_window(window);
-                player.save_library();
-                player.export_state = None;
-                player.close_mini(cx);
-                player.close_video_export(cx);
-                player.close_settings(cx);
-            });
+            let _ = view.update(cx, |player, cx| player.prepare_to_close(window, cx));
             true
         });
         cx.observe_window_bounds(window, |player, window, _| {
@@ -326,6 +324,15 @@ impl Player {
         })
         .detach();
         player
+    }
+
+    fn prepare_to_close(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.capture_window(window);
+        self.save_library();
+        self.export_state = None;
+        self.close_mini(cx);
+        self.close_video_export(cx);
+        self.close_settings(cx);
     }
 
     fn capture_window(&mut self, window: &Window) {
@@ -1672,6 +1679,9 @@ impl Render for Player {
         let pointer_inside = window.is_window_hovered();
         #[cfg(target_os = "macos")]
         let pointer_inside = self.pointer_inside;
+        let window_controls_visible = pointer_inside && !fullscreen;
+        let subtitle_panel_visible =
+            self.subtitles_open && self.playback.ready && self.slide.is_none();
         let stage_hovered =
             pointer_inside && self.stage_bounds.get().contains(&window.mouse_position());
         let toolbar_visible = self.drag.is_some()
@@ -1877,38 +1887,29 @@ impl Render for Player {
                         .items_center()
                         .min_h(px(TOOLBAR_HEIGHT))
                         .px_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(TOOLBAR_HEIGHT))
-                                .flex()
-                                .items_center()
-                                .pr_3()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(rgb(MUTED))
-                                        .child(label),
-                                )
-                                .when(!fullscreen, |this| {
-                                    #[cfg(target_os = "windows")]
-                                    let this = this.on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|player, event: &MouseDownEvent, _, _| {
-                                            player.toolbar_drag = Some(event.position);
-                                        }),
-                                    );
-                                    #[cfg(target_os = "macos")]
-                                    let this =
-                                        this.on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            tools::start_window_drag(window);
-                                        });
-                                    this
-                                }),
+                        .when(
+                            window_controls_visible
+                                && !self.sidebar_open
+                                && !subtitle_panel_visible,
+                            |this| this.pr(px(WINDOW_CONTROLS_WIDTH)),
                         )
+                        .child(div().flex_1().min_w(px(24.0)).h(px(TOOLBAR_HEIGHT)).when(
+                            !fullscreen,
+                            |this| {
+                                #[cfg(target_os = "windows")]
+                                let this = this.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|player, event: &MouseDownEvent, _, _| {
+                                        player.toolbar_drag = Some(event.position);
+                                    }),
+                                );
+                                #[cfg(target_os = "macos")]
+                                let this = this.on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    tools::start_window_drag(window);
+                                });
+                                this
+                            },
+                        ))
                         .child(self.top_toolbar(export_available)),
                 )
             })
@@ -2083,10 +2084,9 @@ impl Render for Player {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .when(
-                        self.subtitles_open && self.playback.ready && self.slide.is_none(),
-                        |this| this.child(self.subtitle_panel(cx)),
-                    )
+                    .when(subtitle_panel_visible, |this| {
+                        this.child(self.subtitle_panel(cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -2097,7 +2097,9 @@ impl Render for Player {
                                 let stage_bounds = self.stage_bounds.clone();
                                 move |children, _, _| stage_bounds.set(children[0])
                             })
-                            .when(self.sidebar_open, |this| this.child(self.sidebar(cx))),
+                            .when(self.sidebar_open, |this| {
+                                this.child(self.sidebar(!fullscreen && !subtitle_panel_visible, cx))
+                            }),
                     ),
             )
             .when_some(self.export_progress(cx), |this, progress| {
@@ -2181,13 +2183,16 @@ impl Render for Player {
             );
         #[cfg(target_os = "macos")]
         let root = root.child(track_pointer(cx, |player| &mut player.pointer_inside));
-        if let Some(input) = &self.links {
+        let root = if let Some(input) = &self.links {
             root.child(self.link_panel(input, cx))
         } else {
             root.when_some(self.torrent_picker.as_ref(), |this, picker| {
                 this.child(self.torrent_file_panel(picker, cx))
             })
-        }
+        };
+        root.when(window_controls_visible, |this| {
+            this.child(self.window_controls(window, cx))
+        })
     }
 }
 
@@ -2230,6 +2235,50 @@ fn track_pointer<T: 'static>(
 }
 
 impl Player {
+    fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let (maximize_icon, maximize_label) = if window.is_maximized() {
+            (Icon::RestoreWindow, "还原窗口")
+        } else {
+            (Icon::MaximizeWindow, "最大化")
+        };
+        let window_button = |id, icon, label| {
+            icon_button_with_size(id, icon, label, true, px(16.0)).size(px(WINDOW_BUTTON_SIZE))
+        };
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(WINDOW_CONTROLS_WIDTH))
+            .h(px(TOOLBAR_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .rounded_md()
+                    .bg(rgba(0x181819c0))
+                    .occlude()
+                    .child(
+                        window_button("window-minimize", Icon::Minus, "最小化")
+                            .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(
+                        window_button("window-maximize", maximize_icon, maximize_label)
+                            .on_click(|_, window, _| tools::toggle_maximized(window)),
+                    )
+                    .child(
+                        window_button("window-close", Icon::Close, "关闭窗口").on_click(
+                            cx.listener(|player, _, window, cx| {
+                                player.prepare_to_close(window, cx);
+                                window.remove_window();
+                            }),
+                        ),
+                    ),
+            )
+    }
+
     fn top_toolbar(&self, export_available: bool) -> gpui::Div {
         div()
             .flex()

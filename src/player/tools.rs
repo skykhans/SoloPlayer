@@ -233,6 +233,24 @@ pub(super) fn toggle_maximized(window: &Window) {
     window.zoom_window();
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub(super) fn hide_window_buttons(window: &Window) {
+    use cocoa::{appkit::NSWindowButton, base::id};
+    use objc::{msg_send, runtime::YES, sel, sel_impl};
+
+    if let Ok(window) = native_window(window) {
+        for kind in [
+            NSWindowButton::NSWindowCloseButton,
+            NSWindowButton::NSWindowMiniaturizeButton,
+            NSWindowButton::NSWindowZoomButton,
+        ] {
+            let button: id = unsafe { msg_send![window, standardWindowButton: kind] };
+            let _: () = unsafe { msg_send![button, setHidden: YES] };
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn set_window_visible(window: &Window, visible: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};

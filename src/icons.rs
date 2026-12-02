@@ -59,6 +59,7 @@ icons! {
     Muted => "M3 9v6h4l5 4V5L7 9Z M16 9l6 6m0-6-6 6",
     Fullscreen => "M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6",
     ExitFullscreen => "M3 9h6V3m6 0v6h6m0 6h-6v6m-6 0v-6H3",
+    MaximizeWindow => "M4 4h16v16H4z",
     RestoreWindow => "M8 6V3h13v13h-3M3 8h13v13H3z",
     RotateLeft => "M3 3v6h6 M3 9a9 9 0 0 1 10-5 M10 12h10v8H10Z",
     RotateRight => "M21 3v6h-6 M21 9a9 9 0 0 0-10-5 M4 12h10v8H4Z",

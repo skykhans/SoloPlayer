@@ -78,7 +78,11 @@ impl Render for QueueDrag {
 }
 
 impl Player {
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar(
+        &self,
+        reserve_window_controls: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (_, title) = self.page.details();
         div()
             .w(px(SIDEBAR_WIDTH))
@@ -89,6 +93,7 @@ impl Player {
             .border_l_1()
             .border_color(rgb(BORDER))
             .bg(rgb(SURFACE))
+            .when(reserve_window_controls, |this| this.pt(px(TOOLBAR_HEIGHT)))
             .child(
                 div().flex().justify_between().p_3().children(
                     [
