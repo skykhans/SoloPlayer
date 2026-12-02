@@ -9,6 +9,44 @@ use gpui::{
 use super::*;
 
 impl Player {
+    pub(super) fn detect_clipboard_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.library.detect_clipboard_links
+            || !window.is_window_active()
+            || self.settings.is_some()
+            || self.links.is_some()
+            || self.torrent_picker.is_some()
+            || self.clipboard_checked_at.elapsed() < Duration::from_millis(600)
+        {
+            return;
+        }
+        self.clipboard_checked_at = Instant::now();
+        let link = cx.read_from_clipboard().and_then(|item| item.text()).and_then(|text| {
+            let text = text.trim();
+            let recognized = match Source::from_link(text)? {
+                Source::Remote(url) => {
+                    let path = std::path::Path::new(url.path());
+                    crate::library::is_audio_video(path)
+                        || path.extension().is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("mpd")
+                        })
+                }
+                Source::Torrent(..) | Source::Ed2k(_) => true,
+                Source::File(_) => false,
+            };
+            recognized.then(|| text.to_owned())
+        });
+        if link == self.last_clipboard_link {
+            return;
+        }
+        self.last_clipboard_link = link.clone();
+        if let Some(link) = link {
+            self.open_links(window, cx);
+            self.links.as_ref().unwrap().update(cx, |input, cx| {
+                input.replace_text_in_range(None, &link, window, cx);
+            });
+        }
+    }
+
     pub(super) fn open_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.links.is_none() {
             let input = cx.new(|cx| LinkInput::new(cx.focus_handle()));

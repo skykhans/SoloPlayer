@@ -326,6 +326,9 @@ pub struct Library {
     pub window_size: Option<(f32, f32)>,
     pub subtitle_language: String,
     pub aspect_ratio: AspectRatio,
+    pub clear_history_on_exit: bool,
+    pub close_to_tray: bool,
+    pub detect_clipboard_links: bool,
 }
 
 impl Default for Library {
@@ -340,6 +343,9 @@ impl Default for Library {
             window_size: None,
             subtitle_language: String::new(),
             aspect_ratio: AspectRatio::default(),
+            clear_history_on_exit: false,
+            close_to_tray: false,
+            detect_clipboard_links: false,
         }
     }
 }

@@ -1,121 +1,207 @@
-use gpui::{KeyDownEvent, TitlebarOptions, WeakEntity, WindowBounds, WindowHandle, WindowOptions};
+use gpui::{KeyDownEvent, rgba};
 
 use super::*;
 use crate::speech::{LANGUAGES, Output, Translation};
 
-pub(super) struct SettingsWindow {
-    player: WeakEntity<Player>,
-    main: WindowHandle<Player>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    General,
+    Playback,
+    Subtitles,
+    Shortcuts,
+}
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "常规",
+            Self::Playback => "播放与画面",
+            Self::Subtitles => "字幕与音频",
+            Self::Shortcuts => "快捷键",
+        }
+    }
+}
+
+pub(super) struct Settings {
+    page: Page,
     focus: FocusHandle,
+    start_on_login: Option<bool>,
+    error: Option<String>,
 }
 
 impl Player {
-    pub(super) fn open_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.settings
-            && handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        {
-            return;
-        }
-        let main = window
-            .window_handle()
-            .downcast::<Player>()
-            .expect("player window");
-        let display_id = window.display(cx).map(|display| display.id());
-        let bounds = Bounds::centered(display_id, size(px(680.0), px(660.0)), cx);
-        let owner = cx.weak_entity();
-        cx.defer(move |cx| {
-            let Some(player) = owner.upgrade() else {
-                return;
-            };
-            let result = cx.open_window(
-                WindowOptions {
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("设置 · Solo Player".into()),
-                        ..Default::default()
-                    }),
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(440.0), px(400.0))),
-                    display_id,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    #[cfg(target_os = "windows")]
-                    crate::set_window_icon(window);
-                    cx.new(|cx| {
-                        let mut state = settings_state(player.read(cx));
-                        cx.observe(&player, move |_, player, cx| {
-                            let next = settings_state(player.read(cx));
-                            if state != next {
-                                state = next;
-                                cx.notify();
-                            }
-                        })
-                        .detach();
-                        let focus = cx.focus_handle();
-                        focus.focus(window);
-                        SettingsWindow {
-                            player: owner,
-                            main,
-                            focus,
-                        }
-                    })
-                },
-            );
-            player.update(cx, |player, cx| {
-                match result {
-                    Ok(handle) => player.settings = Some(handle),
-                    Err(error) => player.notice = Some(format!("无法打开设置窗口 · {error}")),
-                }
-                cx.notify();
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            let focus = cx.focus_handle();
+            focus.focus(window);
+            let status = desktop::starts_on_login();
+            self.settings = Some(Settings {
+                page: Page::General,
+                focus,
+                start_on_login: status.as_ref().ok().copied(),
+                error: status.err().map(|error| format!("无法读取开机自启状态 · {error}")),
             });
-        });
-    }
-
-    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.settings.take() {
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            });
+            cx.notify();
         }
     }
-}
 
-fn settings_state(player: &Player) -> (u64, bool, bool, bool, bool, bool) {
-    (
-        player.media_generation,
-        player.playback.ready,
-        player.playback.video,
-        player.smart.busy(),
-        player.actual_size,
-        player.topmost,
-    )
-}
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = None;
+        self.focus.focus(window);
+        cx.notify();
+    }
 
-impl Render for SettingsWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut view = div()
-            .id("player-settings")
-            .size_full()
-            .track_focus(&self.focus)
-            .on_key_down(|event: &KeyDownEvent, window, _| {
-                if event.keystroke.key == "escape" {
-                    window.remove_window();
-                }
-            })
-            .overflow_y_scroll()
-            .bg(rgb(SURFACE))
-            .text_color(rgb(TEXT))
-            .p_5();
-        let Some(owner) = self.player.upgrade() else {
-            return view;
+    pub(super) fn settings_panel(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = settings.page;
+        let content = match page {
+            Page::General => self.general_settings(settings, cx),
+            Page::Playback => self.playback_settings(cx),
+            Page::Subtitles => self.subtitle_settings(cx),
+            Page::Shortcuts => shortcuts(),
         };
-        let player = owner.read(cx);
-        let main = self.main;
-        let playback = section("播放")
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(rgba(0x000000ad))
+            .track_focus(&settings.focus)
+            .on_key_down(cx.listener(|player, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    player.close_settings(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .w(px(672.0))
+                    .h(px(446.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .flex()
+                    .overflow_hidden()
+                    .rounded_xl()
+                    .bg(rgb(0x202022))
+                    .text_color(rgb(TEXT))
+                    .child(
+                        div()
+                            .w(px(132.0))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .bg(rgb(0x272629))
+                            .p_3()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_2()
+                                    .pb_3()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("设置"),
+                            )
+                            .children([Page::General, Page::Playback, Page::Subtitles, Page::Shortcuts]
+                                .into_iter().enumerate().map(|(index, item)| {
+                                    button(("settings-page", index), ButtonState::selected(page == item))
+                                        .justify_start()
+                                        .px_2()
+                                        .child(item.label())
+                                        .on_click(cx.listener(move |player, _, _, cx| {
+                                            player.settings.as_mut().unwrap().page = item;
+                                            cx.notify();
+                                        }))
+                                })),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .justify_end()
+                                    .pt_2()
+                                    .pr_2()
+                                    .child(icon_button("close-settings", Icon::Close, "关闭设置 · Esc", ButtonState::Transparent)
+                                        .on_click(cx.listener(|player, _, window, cx| player.close_settings(window, cx)))),
+                            )
+                            .child(div().id(page.label()).flex_1().min_h_0().overflow_y_scroll().px_6().pb_5().child(content)),
+                    ),
+            )
+    }
+
+    fn general_settings(&self, settings: &Settings, cx: &Context<Self>) -> gpui::Div {
+        let prefs = &self.library;
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(section("启动时").child(
+                option("start-on-login", "开机自启", settings.start_on_login == Some(true), false)
+                    .when(settings.start_on_login.is_some(), |this| {
+                        this.on_click(cx.listener(|player, _, _, cx| {
+                            let settings = player.settings.as_mut().unwrap();
+                            let enabled = settings.start_on_login == Some(false);
+                            match desktop::set_start_on_login(enabled) {
+                                Ok(()) => {
+                                    settings.start_on_login = Some(enabled);
+                                    settings.error = None;
+                                }
+                                Err(error) => settings.error = Some(format!("无法修改开机自启 · {error}")),
+                            }
+                            cx.notify();
+                        }))
+                    }),
+            ))
+            .child(section("退出时").child(
+                option("clear-history-on-exit", "清除本地播放记录", prefs.clear_history_on_exit, false)
+                    .on_click(cx.listener(|player, _, _, cx| {
+                        player.library.clear_history_on_exit = !player.library.clear_history_on_exit;
+                        player.save_library();
+                        cx.notify();
+                    })),
+            ))
+            .child(section("关闭时").child(
+                div().flex().flex_wrap().gap_x_5().children([
+                    (true, if cfg!(target_os = "macos") { "隐藏到程序坞" } else { "最小化到系统托盘" }),
+                    (false, "退出程序"),
+                ].into_iter().map(|(tray, label)| {
+                    option(label, label, prefs.close_to_tray == tray, true)
+                        .on_click(cx.listener(move |player, _, _, cx| {
+                            player.library.close_to_tray = tray;
+                            player.save_library();
+                            cx.notify();
+                        }))
+                })),
+            ))
+            .child(section("剪贴板识别").child(
+                option("clipboard-links", "自动识别剪贴板播放链接", prefs.detect_clipboard_links, false)
+                    .on_click(cx.listener(|player, _, _, cx| {
+                        player.library.detect_clipboard_links = !player.library.detect_clipboard_links;
+                        player.last_clipboard_link = None;
+                        player.save_library();
+                        cx.notify();
+                    })),
+            ))
+            .when_some(settings.error.as_ref().or(self.library_error.as_ref()), |this, error| {
+                this.child(div().text_sm().text_color(rgb(ACCENT)).child(error.clone()))
+            })
+    }
+
+    fn playback_settings(&self, cx: &Context<Self>) -> gpui::Div {
+        let player = self;
+        div().flex().flex_col().gap_6().child(section("播放")
             .child(choices(
-                main,
+                cx,
                 "播放模式",
                 player.queue.order,
                 [
@@ -129,7 +215,7 @@ impl Render for SettingsWindow {
                 |player, value, _, cx| player.set_play_order(value, cx),
             ))
             .child(choices(
-                main,
+                cx,
                 "播放倍速",
                 player.library.speed,
                 SPEEDS.map(|speed| (speed, format!("{speed}×"))),
@@ -137,16 +223,15 @@ impl Render for SettingsWindow {
                 |player, speed, _, cx| player.change_speed(speed, cx),
             ))
             .child(choices(
-                main,
+                cx,
                 "每张图片停留时间",
                 player.slide_seconds,
                 slideshow::INTERVALS.map(|seconds| (seconds, format!("{seconds} 秒"))),
                 true,
                 |player, seconds, _, _| player.set_slide_seconds(seconds),
-            ));
-        let display = section("画面与窗口")
+            ))).child(section("画面与窗口")
             .child(choices(
-                main,
+                cx,
                 "画面比例",
                 player.library.aspect_ratio,
                 [
@@ -167,23 +252,19 @@ impl Render for SettingsWindow {
                 },
             ))
             .child(choices(
-                main,
+                cx,
                 "画面尺寸",
                 player.actual_size,
                 [(false, "适应窗口"), (true, "原始尺寸")],
                 player.frame.is_some() && player.playback.video && !player.album_art,
                 |player, _, window, cx| player.toggle_actual_size(window, cx),
-            ))
-            .child(choices(
-                main,
-                "主窗口置顶",
-                player.topmost,
-                [(false, "关闭"), (true, "开启")],
-                true,
-                |_, _, window, cx| window.dispatch_action(Box::new(ToggleTopmost), cx),
-            ));
+            )))
+    }
+
+    fn subtitle_settings(&self, cx: &Context<Self>) -> gpui::Div {
+        let player = self;
         let mut subtitles = section("字幕与音频").child(choices(
-            main,
+            cx,
             "首选字幕语言",
             player.library.subtitle_language.as_str(),
             [
@@ -223,11 +304,9 @@ impl Render for SettingsWindow {
                             media.is_some(),
                         )
                         .when(media.is_some(), |this| {
-                            this.on_click(move |_, window, cx| {
-                                let _ = main
-                                    .update(cx, |player, _, cx| player.adjust(property, -step, cx));
-                                window.refresh();
-                            })
+                            this.on_click(cx.listener(move |player, _, _, cx| {
+                                player.adjust(property, -step, cx);
+                            }))
                         }),
                     )
                     .child(
@@ -248,11 +327,9 @@ impl Render for SettingsWindow {
                             media.is_some(),
                         )
                         .when(media.is_some(), |this| {
-                            this.on_click(move |_, window, cx| {
-                                let _ = main
-                                    .update(cx, |player, _, cx| player.adjust(property, step, cx));
-                                window.refresh();
-                            })
+                            this.on_click(cx.listener(move |player, _, _, cx| {
+                                player.adjust(property, step, cx);
+                            }))
                         }),
                     ),
             );
@@ -260,7 +337,7 @@ impl Render for SettingsWindow {
         let editable = !player.smart.busy();
         let smart = section("智能字幕")
             .child(choices(
-                main,
+                cx,
                 "识别语言",
                 player.smart.language,
                 LANGUAGES
@@ -271,7 +348,7 @@ impl Render for SettingsWindow {
                 |player, value, _, _| player.smart.language = value,
             ))
             .child(choices(
-                main,
+                cx,
                 "字幕输出",
                 player.smart.output,
                 [Output::Original, Output::Chinese, Output::Bilingual]
@@ -281,7 +358,7 @@ impl Render for SettingsWindow {
             ))
             .when(player.smart.output != Output::Original, |this| {
                 this.child(choices(
-                    main,
+                    cx,
                     "翻译引擎",
                     player.smart.translation,
                     [Translation::Ollama, Translation::DeepSeek]
@@ -290,31 +367,61 @@ impl Render for SettingsWindow {
                     |player, value, _, _| player.smart.translation = value,
                 ))
             });
-        view = view.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .children([playback, display, subtitles, smart]),
-        );
-        view
+
+        div().flex().flex_col().gap_6().children([subtitles, smart])
     }
 }
 
 fn section(label: &'static str) -> gpui::Div {
+    div().flex().flex_col().gap_2().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(label))
+}
+
+fn option(id: &'static str, label: &'static str, checked: bool, radio: bool) -> gpui::Stateful<gpui::Div> {
     div()
+        .id(id)
+        .w_fit()
         .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .rounded_lg()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .cursor_pointer()
+        .text_color(rgb(MUTED))
+        .hover(|style| style.text_color(rgb(TEXT)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.0))
+                .border_1()
+                .border_color(rgb(if checked { ACCENT } else { 0x666269 }))
+                .map(|this| if radio { this.rounded_full() } else { this.rounded_sm() })
+                .when(checked, |this| {
+                    if radio {
+                        this.child(div().size(px(8.0)).rounded_full().bg(rgb(ACCENT)))
+                    } else {
+                        this.bg(rgb(ACCENT)).text_color(rgb(STAGE)).child("✓")
+                    }
+                }),
+        )
+        .child(label)
+}
+
+fn shortcuts() -> gpui::Div {
+    let open = if cfg!(target_os = "macos") { "⌘ O" } else { "Ctrl + O" };
+    let link = if cfg!(target_os = "macos") { "⌘ Shift O" } else { "Ctrl + Shift + O" };
+    section("播放快捷键").children([
+        ("打开文件", open), ("打开链接", link), ("播放或暂停", "空格"), ("后退或前进 5 秒", "← / →"),
+        ("调节音量", "↑ / ↓"), ("静音", "M"), ("上一项或下一项", "Page Up / Page Down"),
+        ("停止", "X"), ("全屏", "F"), ("退出全屏", "Esc"), ("字幕", "S"), ("播放列表", "P"),
+        ("截图", "C"), ("画中画", "I"),
+    ].into_iter().map(|(label, keys)| {
+        div().flex().justify_between().gap_3().text_sm().child(label).child(div().text_color(rgb(MUTED)).child(keys))
+    }))
 }
 
 fn choices<T: Copy + 'static>(
-    main: WindowHandle<Player>,
+    cx: &Context<Player>,
     label: &'static str,
     selected: impl PartialEq<T>,
     values: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
@@ -341,12 +448,10 @@ fn choices<T: Copy + 'static>(
                     button((label, index), state).child(text.into()).when(
                         enabled && !is_selected,
                         |this| {
-                            this.on_click(move |_, window, cx| {
-                                let _ = main.update(cx, |player, window, cx| {
-                                    apply(player, value, window, cx)
-                                });
-                                window.refresh();
-                            })
+                            this.on_click(cx.listener(move |player, _, window, cx| {
+                                apply(player, value, window, cx);
+                                cx.notify();
+                            }))
                         },
                     )
                 }),
