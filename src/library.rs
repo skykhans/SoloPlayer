@@ -131,41 +131,17 @@ pub fn is_photo(path: &Path) -> bool {
         })
 }
 
+pub const AUDIO_VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "ts", "m2ts", "wmv", "rmvb", "flv",
+    "ogv", "y4m", "mp3", "aac", "m4a", "flac", "wav", "ogg", "opus", "aiff", "alac", "wma", "ape",
+    "ac3", "dts",
+];
+
 pub fn is_audio_video(path: &Path) -> bool {
     path.extension()
         .and_then(|suffix| suffix.to_str())
         .is_some_and(|suffix| {
-            matches!(
-                suffix.to_ascii_lowercase().as_str(),
-                "mp4"
-                    | "m4v"
-                    | "mkv"
-                    | "mov"
-                    | "webm"
-                    | "avi"
-                    | "mpeg"
-                    | "mpg"
-                    | "ts"
-                    | "m2ts"
-                    | "wmv"
-                    | "rmvb"
-                    | "flv"
-                    | "ogv"
-                    | "y4m"
-                    | "mp3"
-                    | "aac"
-                    | "m4a"
-                    | "flac"
-                    | "wav"
-                    | "ogg"
-                    | "opus"
-                    | "aiff"
-                    | "alac"
-                    | "wma"
-                    | "ape"
-                    | "ac3"
-                    | "dts"
-            )
+            AUDIO_VIDEO_EXTENSIONS.contains(&suffix.to_ascii_lowercase().as_str())
         })
 }
 
@@ -329,6 +305,7 @@ pub struct Library {
     pub clear_history_on_exit: bool,
     pub close_to_tray: bool,
     pub detect_clipboard_links: bool,
+    pub hide_recent: bool,
 }
 
 impl Default for Library {
@@ -346,6 +323,7 @@ impl Default for Library {
             clear_history_on_exit: false,
             close_to_tray: false,
             detect_clipboard_links: false,
+            hide_recent: false,
         }
     }
 }

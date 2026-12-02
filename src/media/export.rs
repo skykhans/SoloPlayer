@@ -18,6 +18,9 @@ pub struct VideoExport {
     pub bitrate: Option<u32>,
     pub fps: Option<u32>,
     pub crf: u8,
+    pub start: f64,
+    pub length: f64,
+    pub gif: bool,
 }
 
 impl Media {
@@ -68,16 +71,16 @@ impl Media {
             }
             ExportFormat::Video(video) => media.configure_video_export(video)?,
         }
-        if let ExportFormat::Speech { start, length, .. } = format {
-            for (name, value) in [
-                (c"audio-samplerate", c"16000"),
-                (c"audio-channels", c"mono"),
-                (c"hr-seek", c"yes"),
-            ] {
-                media.set_option(name, value)?;
+        match &format {
+            ExportFormat::Speech { start, length, .. } => {
+                media.set_option(c"audio-samplerate", c"16000")?;
+                media.set_option(c"audio-channels", c"mono")?;
+                media.configure_clip(*start, *length)?;
             }
-            media.set_option(c"start", &CString::new(start.to_string()).unwrap())?;
-            media.set_option(c"length", &CString::new(length.to_string()).unwrap())?;
+            ExportFormat::Video(video) if video.start > 0.0 || video.length < video.duration => {
+                media.configure_clip(video.start, video.length)?;
+            }
+            _ => {}
         }
         media.initialize()?;
         media.load_file(&input)?;
@@ -99,8 +102,8 @@ impl Media {
                 }
                 EVENT_NONE => {
                     if let ExportFormat::Video(video) = &format {
-                        let elapsed = media.number(c"time-pos");
-                        let percent = (elapsed / video.duration * 100.0).clamp(0.0, 99.0);
+                        let elapsed = media.number(c"time-pos") - video.start;
+                        let percent = (elapsed / video.length * 100.0).clamp(0.0, 99.0);
                         progress.fetch_max(percent as u8, Ordering::Relaxed);
                     }
                 }
@@ -135,6 +138,12 @@ impl Media {
         Ok(Some(bytes))
     }
 
+    fn configure_clip(&self, start: f64, length: f64) -> Result<()> {
+        self.set_option(c"hr-seek", c"yes")?;
+        self.set_option(c"start", &CString::new(start.to_string()).unwrap())?;
+        self.set_option(c"length", &CString::new(length.to_string()).unwrap())
+    }
+
     fn configure_video_export(&self, video: &VideoExport) -> Result<()> {
         let video_id = CString::new(video.video_track.to_string()).unwrap();
         let (width, height) = video.size;
@@ -145,10 +154,22 @@ impl Media {
         if let Some(fps) = video.fps {
             filters.push_str(&format!("fps={fps},"));
         }
+        let pixel_format = if video.gif { "rgb8" } else { "yuv420p" };
         let filter = CString::new(format!(
-            "lavfi=[{filters}scale={width}:{height}:flags=lanczos,setsar=1,format=yuv420p]"
+            "lavfi=[{filters}scale={width}:{height}:flags=lanczos,setsar=1,format={pixel_format}]"
         ))
         .unwrap();
+        for (name, value) in [
+            (c"vid", video_id.as_c_str()),
+            (c"video-rotate", c"no"),
+            (c"vf", &filter),
+        ] {
+            self.set_option(name, value)?;
+        }
+        if video.gif {
+            self.set_option(c"of", c"gif")?;
+            return self.set_option(c"ovc", c"gif");
+        }
         let audio_bitrate = if video.audio_track.is_some() {
             video
                 .bitrate
@@ -167,9 +188,6 @@ impl Media {
         );
         let video_options = CString::new(video_options).unwrap();
         for (name, value) in [
-            (c"vid", video_id.as_c_str()),
-            (c"video-rotate", c"no"),
-            (c"vf", &filter),
             (c"of", c"mp4"),
             (c"ofopts", c"movflags=+faststart"),
             (c"ovc", c"libx264"),

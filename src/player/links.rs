@@ -20,21 +20,24 @@ impl Player {
             return;
         }
         self.clipboard_checked_at = Instant::now();
-        let link = cx.read_from_clipboard().and_then(|item| item.text()).and_then(|text| {
-            let text = text.trim();
-            let recognized = match Source::from_link(text)? {
-                Source::Remote(url) => {
-                    let path = std::path::Path::new(url.path());
-                    crate::library::is_audio_video(path)
-                        || path.extension().is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("mpd")
-                        })
-                }
-                Source::Torrent(..) | Source::Ed2k(_) => true,
-                Source::File(_) => false,
-            };
-            recognized.then(|| text.to_owned())
-        });
+        let link = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|text| {
+                let text = text.trim();
+                let recognized = match Source::from_link(text)? {
+                    Source::Remote(url) => {
+                        let path = std::path::Path::new(url.path());
+                        crate::library::is_audio_video(path)
+                            || path.extension().is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("mpd")
+                            })
+                    }
+                    Source::Torrent(..) | Source::Ed2k(_) => true,
+                    Source::File(_) => false,
+                };
+                recognized.then(|| text.to_owned())
+            });
         if link == self.last_clipboard_link {
             return;
         }
@@ -49,7 +52,7 @@ impl Player {
 
     pub(super) fn open_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.links.is_none() {
-            let input = cx.new(|cx| LinkInput::new(cx.focus_handle()));
+            let input = cx.new(|cx| LinkInput::new(cx.focus_handle(), "粘贴媒体链接或磁力链接"));
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             self.links = Some(input);
         }
@@ -264,7 +267,8 @@ impl Player {
 
 pub(super) struct LinkInput {
     focus: FocusHandle,
-    text: String,
+    pub(super) text: String,
+    placeholder: &'static str,
     anchor: usize,
     caret: usize,
     marked: Option<Range<usize>>,
@@ -274,10 +278,11 @@ pub(super) struct LinkInput {
 }
 
 impl LinkInput {
-    fn new(focus: FocusHandle) -> Self {
+    pub(super) fn new(focus: FocusHandle, placeholder: &'static str) -> Self {
         Self {
             focus,
             text: String::new(),
+            placeholder,
             anchor: 0,
             caret: 0,
             marked: None,
@@ -289,6 +294,16 @@ impl LinkInput {
 
     fn selection(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
+        if !self.text.is_empty() {
+            self.replace(Some(0..self.text.encode_utf16().count()), "", cx);
+        }
+    }
+
+    pub(super) fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace(None, text, cx);
     }
 
     fn replace(
@@ -530,7 +545,7 @@ impl Render for LinkInput {
                         let input = entity.read(cx);
                         let empty = input.text.is_empty();
                         let text: SharedString = if empty {
-                            "粘贴媒体链接或磁力链接".into()
+                            input.placeholder.into()
                         } else {
                             input.text.clone().into()
                         };

@@ -7,7 +7,15 @@ use crate::{
 };
 
 const RESOLUTIONS: [i64; 7] = [0, 2160, 1440, 1080, 720, 480, 360];
-const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
+const FRAME_RATES: [Option<u32>; 7] = [
+    None,
+    Some(24),
+    Some(25),
+    Some(30),
+    Some(50),
+    Some(60),
+    Some(12),
+];
 const QUALITIES: [(u8, &str); 3] = [(20, "标准"), (16, "高画质"), (26, "较小体积")];
 const TARGET_OVERHEAD: f64 = 8_000_000.0 * 0.98;
 
@@ -16,6 +24,8 @@ enum Field {
     Width,
     Height,
     Target,
+    Start,
+    End,
 }
 
 struct Settings {
@@ -27,6 +37,9 @@ struct Settings {
     target_mode: bool,
     target: String,
     keep_audio: bool,
+    gif: bool,
+    start: String,
+    end: String,
 }
 
 impl Settings {
@@ -54,27 +67,41 @@ impl Settings {
 
     fn apply(&self, mut video: VideoExport) -> Result<VideoExport, String> {
         video.size = self.dimensions(video.size)?;
+        let start = self.start.parse::<f64>().map_err(|_| "请输入片段起点")?;
+        let end = if self.end.is_empty() {
+            video.duration
+        } else {
+            self.end.parse::<f64>().map_err(|_| "请输入片段终点")?
+        };
+        if !(0.0 <= start && start < end && end <= video.duration) {
+            return Err(format!(
+                "片段范围须在 0 至 {:.3} 秒之间，终点须晚于起点",
+                video.duration
+            ));
+        }
+        video.start = start;
+        video.length = end - start;
+        video.gif = self.gif;
         video.fps = FRAME_RATES[self.frame_rate];
         video.crf = QUALITIES[self.quality].0;
-        if !self.keep_audio {
+        if self.gif || !self.keep_audio {
             video.audio_track = None;
         }
-        if self.target_mode {
+        if self.target_mode && !self.gif {
             let mb = self
                 .target
                 .parse::<f64>()
                 .ok()
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .ok_or("请输入大于 0 的目标大小（MB）")?;
-            let bitrate = mb * TARGET_OVERHEAD / video.duration;
+            let bitrate = mb * TARGET_OVERHEAD / video.length;
             let minimum = if video.audio_track.is_some() {
                 96_000.0
             } else {
                 64_000.0
             };
             if bitrate < minimum {
-                let minimum_mb =
-                    (minimum * video.duration / TARGET_OVERHEAD * 100.0).ceil() / 100.0;
+                let minimum_mb = (minimum * video.length / TARGET_OVERHEAD * 100.0).ceil() / 100.0;
                 return Err(format!("目标大小至少为 {minimum_mb:.2} MB"));
             }
             if bitrate > f64::from(i32::MAX) {
@@ -90,7 +117,13 @@ impl Settings {
             Field::Width => &mut self.width,
             Field::Height => &mut self.height,
             Field::Target => &mut self.target,
+            Field::Start => &mut self.start,
+            Field::End => &mut self.end,
         }
+    }
+
+    fn extension(&self) -> &'static str {
+        if self.gif { "gif" } else { "mp4" }
     }
 }
 
@@ -130,6 +163,9 @@ impl Player {
                 bitrate: None,
                 fps: None,
                 crf: QUALITIES[0].0,
+                start: 0.0,
+                length: duration,
+                gif: false,
             },
         ))
     }
@@ -138,14 +174,23 @@ impl Player {
         self.video_export_spec().is_some()
     }
 
-    pub(super) fn open_video_export(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn open_video_export(&mut self, gif: bool, window: &Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.video_export {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             return;
         }
-        let (Some((input, video)), Ok(engine)) = (self.video_export_spec(), &self.engine) else {
+        let (Some((input, mut video)), Ok(engine)) = (self.video_export_spec(), &self.engine)
+        else {
             return;
         };
+        video.gif = gif;
+        if gif {
+            video.start = self
+                .playback
+                .position
+                .clamp(0.0, (video.duration - 1.0).max(0.0));
+            video.length = 5.0_f64.min(video.duration - video.start);
+        }
         let input = input.to_owned();
         let engine = engine.clone();
         let source_fps = self.media.as_ref().unwrap().number(c"container-fps");
@@ -228,14 +273,21 @@ impl Player {
             source_fps,
             audio_label,
             settings: Settings {
-                resolution: 0,
+                resolution: if video.gif { RESOLUTIONS.len() - 1 } else { 0 },
                 width: (width + width % 2).to_string(),
                 height: (height + height % 2).to_string(),
-                frame_rate: 0,
+                frame_rate: if video.gif { FRAME_RATES.len() - 1 } else { 0 },
                 quality: 0,
                 target_mode: false,
                 target: String::new(),
                 keep_audio: video.audio_track.is_some(),
+                gif: video.gif,
+                start: format!("{:.3}", video.start),
+                end: if video.start + video.length >= video.duration {
+                    String::new()
+                } else {
+                    format!("{:.3}", video.start + video.length)
+                },
             },
             editing: None,
             path: None,
@@ -263,12 +315,13 @@ impl VideoExportWindow {
 
     fn output(&self) -> PathBuf {
         if let Some(path) = &self.path {
-            return path.clone();
+            return path.with_extension(self.settings.extension());
         }
         let stem = self.input.file_stem().unwrap_or_default().to_string_lossy();
+        let extension = self.settings.extension();
         let name = match self.settings.dimensions(self.video.size) {
-            Ok((width, height)) => format!("{stem} - {width}x{height}.mp4"),
-            Err(_) => format!("{stem} - 导出.mp4"),
+            Ok((width, height)) => format!("{stem} - {width}x{height}.{extension}"),
+            Err(_) => format!("{stem} - 导出.{extension}"),
         };
         self.input.with_file_name(name)
     }
@@ -288,8 +341,7 @@ impl VideoExportWindow {
                 view.choosing_path = false;
                 view.focus.focus(window);
                 match target {
-                    Ok(Ok(Some(mut path))) => {
-                        path.set_extension("mp4");
+                    Ok(Ok(Some(path))) => {
                         view.path = Some(path);
                         view.message = None;
                     }
@@ -400,7 +452,9 @@ impl VideoExportWindow {
                 }
             } else if let Some(text) = key.key_char.as_deref()
                 && (text.len() == 1 && text.as_bytes()[0].is_ascii_digit()
-                    || field == Field::Target && text == "." && (replace || !value.contains('.')))
+                    || matches!(field, Field::Target | Field::Start | Field::End)
+                        && text == "."
+                        && (replace || !value.contains('.')))
                 && (replace || value.len() < 10)
             {
                 if replace {
@@ -577,6 +631,21 @@ impl Render for VideoExportWindow {
                             .text_sm()
                             .gap_1()
                             .child(self.options(
+                                "video-format",
+                                "格式",
+                                usize::from(settings.gif),
+                                ["MP4", "GIF"],
+                                cx,
+                                |settings, index| settings.gif = index == 1,
+                            ))
+                            .child(
+                                row("导出范围")
+                                    .child(self.numeric(Field::Start, &settings.start, "起点", cx))
+                                    .child("–")
+                                    .child(self.numeric(Field::End, &settings.end, "到末尾", cx))
+                                    .child(div().text_color(rgb(MUTED)).child("秒")),
+                            )
+                            .child(self.options(
                                 "resolution",
                                 "分辨率",
                                 settings.resolution,
@@ -622,53 +691,60 @@ impl Render for VideoExportWindow {
                                 cx,
                                 |settings, index| settings.frame_rate = index,
                             ))
-                            .child(row("编码").child("MP4 · H.264").child(
-                                div().text_color(rgb(MUTED)).child(if settings.keep_audio {
-                                    "AAC"
-                                } else {
-                                    "无音轨"
-                                }),
-                            ))
-                            .child(match &self.audio_label {
-                                Some(audio) => self.options(
-                                    "audio",
-                                    "音轨",
-                                    usize::from(!settings.keep_audio),
-                                    [audio.clone(), "静音".into()],
-                                    cx,
-                                    |settings, index| settings.keep_audio = index == 0,
-                                ),
-                                None => row("音轨").child("无音轨"),
-                            })
-                            .child(self.options(
-                                "size-mode",
-                                "体积模式",
-                                usize::from(settings.target_mode),
-                                ["画质优先", "目标大小"],
-                                cx,
-                                |settings, index| settings.target_mode = index == 1,
-                            ))
-                            .when(settings.target_mode, |this| {
-                                this.child(
-                                    row("目标大小")
-                                        .child(self.numeric(
-                                            Field::Target,
-                                            &settings.target,
-                                            "目标 MB",
-                                            cx,
-                                        ))
-                                        .child(div().text_color(rgb(MUTED)).child("MB · 估算值")),
-                                )
-                            })
-                            .when(!settings.target_mode, |this| {
-                                this.child(self.options(
-                                    "quality",
-                                    "画质",
-                                    settings.quality,
-                                    QUALITIES.map(|(_, label)| label),
-                                    cx,
-                                    |settings, index| settings.quality = index,
+                            .when(!settings.gif, |this| {
+                                this.child(row("编码").child("H.264").child(
+                                    div().text_color(rgb(MUTED)).child(if settings.keep_audio {
+                                        "AAC"
+                                    } else {
+                                        "无音轨"
+                                    }),
                                 ))
+                                .child(match &self.audio_label {
+                                    Some(audio) => self.options(
+                                        "audio",
+                                        "音轨",
+                                        usize::from(!settings.keep_audio),
+                                        [audio.clone(), "静音".into()],
+                                        cx,
+                                        |settings, index| settings.keep_audio = index == 0,
+                                    ),
+                                    None => row("音轨").child("无音轨"),
+                                })
+                                .child(self.options(
+                                    "size-mode",
+                                    "体积模式",
+                                    usize::from(settings.target_mode),
+                                    ["画质优先", "目标大小"],
+                                    cx,
+                                    |settings, index| settings.target_mode = index == 1,
+                                ))
+                                .when(settings.target_mode, |this| {
+                                    this.child(
+                                        row("目标大小")
+                                            .child(self.numeric(
+                                                Field::Target,
+                                                &settings.target,
+                                                "目标 MB",
+                                                cx,
+                                            ))
+                                            .child(
+                                                div().text_color(rgb(MUTED)).child("MB · 估算值"),
+                                            ),
+                                    )
+                                })
+                                .when(
+                                    !settings.target_mode,
+                                    |this| {
+                                        this.child(self.options(
+                                            "quality",
+                                            "画质",
+                                            settings.quality,
+                                            QUALITIES.map(|(_, label)| label),
+                                            cx,
+                                            |settings, index| settings.quality = index,
+                                        ))
+                                    },
+                                )
                             }),
                     ),
             )

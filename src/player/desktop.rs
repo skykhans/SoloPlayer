@@ -55,40 +55,98 @@ mod windows_desktop {
 
     pub(in crate::player) fn starts_on_login() -> Result<bool, String> {
         let result = unsafe {
-            RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None)
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                NAME,
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                None,
+            )
         };
         match result {
             ERROR_FILE_NOT_FOUND => Ok(false),
-            result => result.ok().map(|()| true).map_err(|error| error.to_string()),
+            result => result
+                .ok()
+                .map(|()| true)
+                .map_err(|error| error.to_string()),
         }
     }
 
     pub(in crate::player) fn set_start_on_login(enabled: bool) -> Result<(), String> {
-        let result = if enabled {
-            let path = std::env::current_exe().map_err(|error| error.to_string())?;
-            let command: Vec<u16> = [u16::from(b'"')]
-                .into_iter()
-                .chain(path.as_os_str().encode_wide())
-                .chain([u16::from(b'"'), 0])
-                .collect();
-            unsafe {
-                RegSetKeyValueW(
-                    HKEY_CURRENT_USER,
-                    RUN,
-                    NAME,
-                    REG_SZ.0,
-                    Some(command.as_ptr().cast()),
-                    (command.len() * size_of::<u16>()) as u32,
-                )
-            }
-        } else {
-            let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) };
-            if result == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            result
-        };
+        if enabled {
+            return write_registry_string(RUN, NAME, &launch_command("")?);
+        }
+        let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) };
+        if result == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
         result.ok().map_err(|error| error.to_string())
+    }
+
+    fn launch_command(arguments: &str) -> Result<Vec<u16>, String> {
+        let path = std::env::current_exe().map_err(|error| error.to_string())?;
+        Ok([u16::from(b'"')]
+            .into_iter()
+            .chain(path.as_os_str().encode_wide())
+            .chain([u16::from(b'"')])
+            .chain(arguments.encode_utf16())
+            .chain([0])
+            .collect())
+    }
+
+    fn write_registry_string(key: PCWSTR, name: PCWSTR, text: &[u16]) -> Result<(), String> {
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                REG_SZ.0,
+                Some(text.as_ptr().cast()),
+                std::mem::size_of_val(text) as u32,
+            )
+        }
+        .ok()
+        .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::player) fn register_file_associations() -> Result<(), String> {
+        let capabilities = w!("Software\\Solo Player\\Capabilities");
+        let associations = w!("Software\\Solo Player\\Capabilities\\FileAssociations");
+        let prog_id = w!("SoloPlayer.Media");
+        let command = launch_command(" \"%1\"")?;
+        // Each value includes the UTF-16 terminator required by REG_SZ.
+        let write = |key, name, value: PCWSTR| {
+            let value =
+                unsafe { std::slice::from_raw_parts(value.as_ptr(), value.as_wide().len() + 1) };
+            write_registry_string(key, name, value)
+        };
+        write(
+            w!("Software\\Classes\\SoloPlayer.Media"),
+            PCWSTR::null(),
+            w!("Solo Player 媒体"),
+        )?;
+        write_registry_string(
+            w!("Software\\Classes\\SoloPlayer.Media\\shell\\open\\command"),
+            PCWSTR::null(),
+            &command,
+        )?;
+        write(capabilities, w!("ApplicationName"), NAME)?;
+        write(
+            capabilities,
+            w!("ApplicationDescription"),
+            w!("播放本地音频和视频"),
+        )?;
+        for extension in crate::library::AUDIO_VIDEO_EXTENSIONS {
+            let key: Vec<u16> = [u16::from(b'.')]
+                .into_iter()
+                .chain(extension.encode_utf16())
+                .chain([0])
+                .collect();
+            write(associations, PCWSTR(key.as_ptr()), prog_id)?;
+        }
+        write(w!("Software\\RegisteredApplications"), NAME, capabilities)
     }
 
     pub(in crate::player) struct Tray {
@@ -117,7 +175,7 @@ mod windows_desktop {
                 }),
                 ..Default::default()
             };
-            let name = NAME.as_wide();
+            let name = unsafe { NAME.as_wide() };
             icon.szTip[..name.len()].copy_from_slice(name);
             let state = Box::new(TrayState {
                 icon,
@@ -126,7 +184,12 @@ mod windows_desktop {
                 exiting: Cell::new(false),
             });
             let installed = unsafe {
-                SetWindowSubclass(hwnd, Some(tray_message), SUBCLASS, (&*state as *const _) as usize)
+                SetWindowSubclass(
+                    hwnd,
+                    Some(tray_message),
+                    SUBCLASS,
+                    (&*state as *const _) as usize,
+                )
             };
             installed.ok().map_err(|error| error.to_string())?;
             Ok(Self { state })
@@ -137,7 +200,9 @@ mod windows_desktop {
                 .ok()
                 .map_err(|error| error.to_string())?;
             self.state.hidden.set(true);
-            unsafe { let _ = ShowWindow(self.state.icon.hWnd, SW_HIDE); }
+            unsafe {
+                let _ = ShowWindow(self.state.icon.hWnd, SW_HIDE);
+            }
             Ok(())
         }
 
@@ -149,7 +214,9 @@ mod windows_desktop {
     impl TrayState {
         fn remove_icon(&self) {
             if self.hidden.replace(false) {
-                unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon); }
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon);
+                }
             }
         }
     }
@@ -157,7 +224,9 @@ mod windows_desktop {
     impl Drop for Tray {
         fn drop(&mut self) {
             self.state.remove_icon();
-            unsafe { let _ = RemoveWindowSubclass(self.state.icon.hWnd, Some(tray_message), SUBCLASS); }
+            unsafe {
+                let _ = RemoveWindowSubclass(self.state.icon.hWnd, Some(tray_message), SUBCLASS);
+            }
         }
     }
 
@@ -195,9 +264,13 @@ mod windows_desktop {
         }
         if msg == WM_NCDESTROY {
             state.remove_icon();
-            unsafe { let _ = RemoveWindowSubclass(hwnd, Some(tray_message), SUBCLASS); }
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(tray_message), SUBCLASS);
+            }
         } else if msg == state.taskbar_created && state.hidden.get() {
-            unsafe { let _ = Shell_NotifyIconW(NIM_ADD, &state.icon); }
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_ADD, &state.icon);
+            }
         }
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
@@ -212,7 +285,13 @@ mod windows_desktop {
                 AppendMenuW(menu, MF_STRING, 2, w!("退出 Solo Player"))?;
                 let _ = SetForegroundWindow(hwnd);
                 let command = TrackPopupMenu(
-                    menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pointer.x, pointer.y, None, hwnd, None,
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    pointer.x,
+                    pointer.y,
+                    None,
+                    hwnd,
+                    None,
                 );
                 let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                 Ok(command.0)
@@ -257,7 +336,9 @@ pub(super) fn set_start_on_login(enabled: bool) -> Result<(), String> {
         } else {
             let description: id = msg_send![error, localizedDescription];
             let utf8: *const std::ffi::c_char = msg_send![description, UTF8String];
-            Err(std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned())
+            Err(std::ffi::CStr::from_ptr(utf8)
+                .to_string_lossy()
+                .into_owned())
         }
     }
 }

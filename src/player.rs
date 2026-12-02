@@ -27,6 +27,7 @@ use crate::{
 mod desktop;
 mod export;
 mod links;
+mod menus;
 mod mini;
 mod online_subtitles;
 mod settings;
@@ -38,7 +39,7 @@ mod torrent_picker;
 mod video_export;
 use export::ExportState;
 use settings::Settings;
-use sidebar::{Page, Thumbnails};
+use sidebar::{HomePage, Page, Thumbnails};
 use slideshow::Slide;
 use video_export::VideoExportWindow;
 
@@ -69,6 +70,7 @@ actions!(
         Snapshot,
         ExtractAudio,
         ExportVideo,
+        ExportGif,
         PictureInPicture,
         ActualSize,
         NextChapter,
@@ -83,7 +85,7 @@ const SURFACE: u32 = 0x181819;
 const STAGE: u32 = 0x09090a;
 const BORDER: u32 = 0x2c2b2b;
 const SELECTED: u32 = 0x35291f;
-const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const SPEEDS: [f64; 10] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0, 8.0];
 const PREVIEW_WIDTH: f32 = 192.0;
 const TOOLBAR_HEIGHT: f32 = 50.0;
 const WINDOW_BUTTON_SIZE: f32 = 32.0;
@@ -141,7 +143,8 @@ pub struct Player {
     preview_time: Option<PreviewTime>,
     thumbnail: Option<(PreviewTime, Arc<RenderImage>)>,
     media_generation: u64,
-    subtitles_open: bool,
+    playback_menu: Option<menus::PlaybackMenu>,
+    speed_input: Option<gpui::Entity<links::LinkInput>>,
     subtitles: Vec<Track>,
     subtitle_status: SubtitleStatus,
     online_subtitles: online_subtitles::Search,
@@ -158,6 +161,8 @@ pub struct Player {
     last_clipboard_link: Option<String>,
     clipboard_checked_at: Instant,
     page: Page,
+    home_page: HomePage,
+    home_search: gpui::Entity<links::LinkInput>,
     library: Library,
     saved_library: Library,
     library_path: Option<PathBuf>,
@@ -205,10 +210,12 @@ impl Player {
             });
         let focus = cx.focus_handle();
         focus.focus(window);
+        let home_search = cx.new(|cx| links::LinkInput::new(cx.focus_handle(), "搜索本地媒体"));
+        cx.observe(&home_search, |_, _, cx| cx.notify()).detach();
         let library_error = library.as_ref().err().cloned();
         let mut library = library.unwrap_or_default();
         let saved_library = library.clone();
-        if !SPEEDS.contains(&library.speed) {
+        if !(0.25..=8.0).contains(&library.speed) {
             library.speed = 1.0;
         }
         let mut player = Self {
@@ -239,7 +246,8 @@ impl Player {
             preview_time: None,
             thumbnail: None,
             media_generation: 0,
-            subtitles_open: false,
+            playback_menu: None,
+            speed_input: None,
             subtitles: Vec::new(),
             subtitle_status: SubtitleStatus::Idle,
             online_subtitles: online_subtitles::Search::default(),
@@ -259,6 +267,8 @@ impl Player {
             last_clipboard_link: None,
             clipboard_checked_at: Instant::now(),
             page: Page::Queue,
+            home_page: HomePage::Overview,
+            home_search,
             saved_library,
             library,
             library_path,
@@ -339,7 +349,10 @@ impl Player {
     fn request_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         #[cfg(target_os = "windows")]
         if self.library.close_to_tray
-            && !self.tray.as_ref().is_some_and(desktop::Tray::take_exit_request)
+            && !self
+                .tray
+                .as_ref()
+                .is_some_and(desktop::Tray::take_exit_request)
         {
             let result = (|| {
                 if self.tray.is_none() {
@@ -607,6 +620,7 @@ impl Player {
         self.replace_frame(None, window);
         self.playback = Playback::default();
         self.reset_timeline(window);
+        self.close_playback_menu(window);
         self.subtitles.clear();
         self.audio_tracks.clear();
         self.chapters.clear();
@@ -910,6 +924,7 @@ impl Player {
         }
         self.poll_export(cx);
         self.poll_torrent(window, cx);
+        self.refresh_cache_settings(cx);
         self.poll_ed2k(cx);
         self.poll_smart_subtitles(cx);
         if self.last_save.elapsed() >= Duration::from_secs(5) {
@@ -1356,6 +1371,7 @@ impl Player {
     }
 
     fn slider(&self, slider: Slider, cx: &mut Context<Self>) -> gpui::Div {
+        let vertical = slider == Slider::Volume;
         let duration = self.playback.duration;
         let enabled = slider != Slider::Progress || self.playback.seekable && duration > 0.0;
         let value = match slider {
@@ -1370,7 +1386,7 @@ impl Player {
         let release_bounds = bounds.clone();
         let moved = cx.listener(move |player, event: &MouseMoveEvent, _, cx| {
             let bounds = motion_bounds.get();
-            let value = fraction(bounds, event.position);
+            let value = slider_fraction(bounds, event.position, vertical);
             if player.drag == Some(slider) {
                 if event.dragging() {
                     player.slide(slider, value, cx);
@@ -1387,7 +1403,7 @@ impl Player {
         let released = cx.listener(move |player, event: &MouseUpEvent, _, cx| {
             if event.button == MouseButton::Left && player.drag == Some(slider) {
                 let bounds = release_bounds.get();
-                let value = fraction(bounds, event.position);
+                let value = slider_fraction(bounds, event.position, vertical);
                 player.slide(slider, value, cx);
                 player.finish_slide(cx);
                 if slider == Slider::Progress {
@@ -1408,19 +1424,27 @@ impl Player {
         });
         div()
             .relative()
-            .h(px(24.0))
+            .when(vertical, |this| this.w(px(24.0)).h(px(108.0)))
+            .when(!vertical, |this| this.h(px(24.0)))
             .child(
                 canvas(
                     move |bounds, _, _| measured.set(bounds),
                     move |bounds, _, window, _| {
                         let center = bounds.center();
-                        let length = bounds.size.width;
+                        let length = if vertical { bounds.size.height } else { bounds.size.width };
                         let filled = length * value.clamp(0.0, 1.0) as f32;
                         let rail_bounds = |length| {
-                            Bounds::new(
-                                point(bounds.left(), center.y - px(2.0)),
-                                size(length, px(4.0)),
-                            )
+                            if vertical {
+                                Bounds::new(
+                                    point(center.x - px(2.0), bounds.bottom() - length),
+                                    size(px(4.0), length),
+                                )
+                            } else {
+                                Bounds::new(
+                                    point(bounds.left(), center.y - px(2.0)),
+                                    size(length, px(4.0)),
+                                )
+                            }
                         };
                         let mut rail = fill(rail_bounds(length), rgb(0x343335));
                         rail.corner_radii = px(2.0).into();
@@ -1431,7 +1455,11 @@ impl Player {
                                 fill.corner_radii = px(2.0).into();
                                 window.paint_quad(fill);
                             }
-                            let thumb_center = point(bounds.left() + filled, center.y);
+                            let thumb_center = if vertical {
+                                point(center.x, bounds.bottom() - filled)
+                            } else {
+                                point(bounds.left() + filled, center.y)
+                            };
                             let mut thumb = fill(
                                 Bounds::centered_at(thumb_center, size(px(10.0), px(10.0))),
                                 rgb(ACCENT),
@@ -1481,7 +1509,7 @@ impl Player {
                     MouseButton::Left,
                     cx.listener(move |player, event: &MouseDownEvent, _, cx| {
                         let bounds = bounds.get();
-                        let value = fraction(bounds, event.position);
+                        let value = slider_fraction(bounds, event.position, vertical);
                         player.drag = Some(slider);
                         if slider == Slider::Progress {
                             player.hover_progress(Some(hover_at(bounds, value, duration)), cx);
@@ -1494,7 +1522,7 @@ impl Player {
 
     fn timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.slider(Slider::Progress, cx)
-            .flex_1()
+            .flex_none()
             .min_w_0()
             .when_some(self.hover, |this, (seconds, left)| {
                 this.child(
@@ -1533,9 +1561,7 @@ impl Player {
             })
     }
 
-    fn controls(&self, fullscreen: bool, compact: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let position = self.timeline_position();
-        let slider_width = px(if compact { 64.0 } else { 80.0 });
+    fn controls(&self, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Div {
         let (play_icon, play_label) = if self.playback.ended {
             (Icon::Replay, "重播 · 空格")
         } else if self.playback.ready && !self.playback.paused {
@@ -1547,11 +1573,10 @@ impl Player {
         let play_enabled = self.playback.ready
             || self.error.is_some() && photo
             || !self.has_source() && !self.queue.items.is_empty();
-        let playback = div()
+        let transport = div()
             .flex()
-            .when(compact, |this| this.flex_wrap().justify_center())
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(action_button(
                 "previous",
                 Icon::Previous,
@@ -1573,24 +1598,12 @@ impl Player {
                     self.playback.duration > 0.0,
                 ))
             })
-            .child(
-                action_button(
-                    "play",
-                    play_icon,
-                    play_label,
-                    Toggle,
-                    ButtonState::primary(play_enabled),
-                )
-                .w(px(56.0))
-                .h(px(42.0))
-                .rounded_full(),
-            )
             .child(action_button(
-                "stop",
-                Icon::Stop,
-                "停止 · X",
-                Stop,
-                self.has_source(),
+                "play",
+                play_icon,
+                play_label,
+                Toggle,
+                play_enabled,
             ))
             .when(!photo, |this| {
                 this.child(action_button(
@@ -1613,35 +1626,50 @@ impl Player {
                 self.queue.current.is_none_or(|index| {
                     index + 1 < self.queue.items.len() || self.queue.order.wraps()
                 }) && !self.queue.items.is_empty(),
-            ));
-        let display = div()
+            ))
+            .child(action_button(
+                "stop",
+                Icon::Stop,
+                "停止 · X",
+                Stop,
+                self.has_source(),
+            ))
+            .child(
+                div()
+                    .ml_2()
+                    .whitespace_nowrap()
+                    .text_sm()
+                    .text_color(rgb(TEXT))
+                    .when(photo, |this| {
+                        this.flex()
+                            .items_center()
+                            .gap_1()
+                            .children(self.slide_position())
+                    })
+                    .when(!photo, |this| {
+                        this.child(format!(
+                            "{} / {}",
+                            clock(self.timeline_position()),
+                            clock(self.playback.duration)
+                        ))
+                    }),
+            );
+        let controls = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_2()
-            .when(photo, |this| this.children(self.slide_position()))
+            .gap_1()
+            .when(photo, |this| this.children(self.rotation_buttons()))
             .when(!photo, |this| {
                 this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(action_button(
-                            "mute",
-                            if self.muted {
-                                Icon::Muted
-                            } else {
-                                Icon::Volume
-                            },
-                            if self.muted {
-                                "取消静音 · M"
-                            } else {
-                                "静音 · M"
-                            },
-                            Mute,
-                            ButtonState::selected(self.muted),
-                        ))
-                        .child(self.slider(Slider::Volume, cx).w(slider_width)),
+                    self.playback_menu_button(menus::PlaybackMenu::Speed, cx),
                 )
+                .child(self.playback_menu_button(menus::PlaybackMenu::Picture, cx))
+                .child(self.playback_menu_button(menus::PlaybackMenu::Subtitles, cx))
+            })
+            .child(self.playback_menu_button(menus::PlaybackMenu::Queue, cx))
+            .when(!photo, |this| {
+                this.child(self.playback_menu_button(menus::PlaybackMenu::Volume, cx))
             })
             .child(action_button(
                 "fullscreen",
@@ -1658,65 +1686,29 @@ impl Player {
                 Fullscreen,
                 ButtonState::selected(fullscreen),
             ));
-        let rotations = || {
-            div()
-                .flex()
-                .items_center()
-                .children(self.rotation_buttons())
-        };
-        let buttons = if compact {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().flex().justify_center().child(playback))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_y_2()
-                        .items_center()
-                        .justify_between()
-                        .children(photo.then(rotations))
-                        .child(display.ml_auto()),
-                )
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .gap_4()
-                .child(div().flex().flex_1().children(photo.then(rotations)))
-                .child(playback)
-                .child(div().flex().flex_1().justify_end().child(display))
-        };
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .gap_3()
-            .px(if compact { px(14.0) } else { px(24.0) })
-            .pt_3()
-            .pb_4()
-            .when(!photo, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child(div().flex_none().min_w(px(58.0)).child(clock(position)))
-                        .child(self.timeline(cx))
-                        .child(
-                            div()
-                                .flex_none()
-                                .min_w(px(58.0))
-                                .text_right()
-                                .child(clock(self.playback.duration)),
-                        ),
-                )
-            })
-            .child(buttons)
+            .px_4()
+            .pt_2()
+            .pb_2()
+            .bg(gpui::linear_gradient(
+                180.0,
+                gpui::linear_color_stop(gpui::rgba(0x09090a00), 0.0),
+                gpui::linear_color_stop(gpui::rgba(0x09090aed), 1.0),
+            ))
+            .when(!photo, |this| this.child(self.timeline(cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x_2()
+                    .child(transport)
+                    .child(controls),
+            )
     }
 }
 
@@ -1729,12 +1721,11 @@ impl Render for Player {
         #[cfg(target_os = "macos")]
         let pointer_inside = self.pointer_inside;
         let window_controls_visible = pointer_inside && !fullscreen;
-        let subtitle_panel_visible =
-            self.subtitles_open && self.playback.ready && self.slide.is_none();
         let stage_hovered =
             pointer_inside && self.stage_bounds.get().contains(&window.mouse_position());
-        let toolbar_visible = self.drag.is_some()
-            || stage_hovered && (!fullscreen || self.fullscreen_controls_until.is_some());
+        let toolbar_visible = self.has_source() && (self.drag.is_some()
+            || self.playback_menu.is_some()
+            || stage_hovered && (!fullscreen || self.fullscreen_controls_until.is_some()));
         let sidebar_toggle_visible = pointer_inside && (!fullscreen || toolbar_visible);
         if !stage_hovered {
             self.fullscreen_controls_until = None;
@@ -1742,12 +1733,6 @@ impl Render for Player {
         if !toolbar_visible && self.hover.take().is_some() {
             self.request_preview();
         }
-        let stage_width = window.viewport_size().width
-            - if self.sidebar_open {
-                px(SIDEBAR_WIDTH)
-            } else {
-                px(0.0)
-            };
         let label = self.name.clone().unwrap_or_default();
         let audio = self.playback.ready && (!self.playback.video || self.album_art);
         let title = self
@@ -1830,13 +1815,7 @@ impl Render for Player {
             );
             stage.child(image)
         } else if self.error.is_none() && !self.has_source() {
-            let home = self.home(window, cx);
-            stage
-                .flex()
-                .justify_center()
-                .items_center()
-                .p_4()
-                .child(home)
+            stage.child(self.home(window, cx))
         } else if self.error.is_none()
             && self
                 .slide
@@ -1910,6 +1889,10 @@ impl Render for Player {
                             }),
                         )
                         .on_click(cx.listener(|player, click: &gpui::ClickEvent, window, cx| {
+                            if player.close_playback_menu(window) {
+                                cx.notify();
+                                return;
+                            }
                             match click.click_count() {
                                 1 => {
                                     let delay = tools::double_click_interval();
@@ -1945,7 +1928,28 @@ impl Render for Player {
                 let drag_area = drag_area.on_mouse_down(MouseButton::Left, |_, window, _| {
                     tools::start_window_drag(window);
                 });
-                this.child(drag_area)
+                this.child(drag_area.when(self.has_source(), |this| {
+                    this.bg(gpui::linear_gradient(
+                        0.0,
+                        gpui::linear_color_stop(gpui::rgba(0x09090a00), 0.0),
+                        gpui::linear_color_stop(gpui::rgba(0x09090ac0), 1.0),
+                    ))
+                }))
+                .when(self.has_source(), |this| {
+                    this.child(
+                        action_button(
+                            "return-home",
+                            Icon::Home,
+                            "回到首页",
+                            Stop,
+                            ButtonState::Transparent,
+                        )
+                        .absolute()
+                        .left(px(12.0))
+                        .top(px((TOOLBAR_HEIGHT - 36.0) / 2.0))
+                        .occlude(),
+                    )
+                })
             })
             .when(toolbar_visible || caption.is_some(), |this| {
                 this.child(
@@ -1954,14 +1958,13 @@ impl Render for Player {
                         .inset_0()
                         .flex()
                         .flex_col()
-                        .child(
-                            div().flex().flex_1().min_h_0().items_center().pl_3().when(
-                                toolbar_visible,
-                                |this| {
-                                    this.child(self.playback_tools(export_available).max_h_full())
-                                },
-                            ),
-                        )
+                        .child(div().flex().flex_1().min_h_0().items_center().pl_3().when(
+                            toolbar_visible
+                                && self.frame.is_some()
+                                && self.playback.video
+                                && !self.album_art,
+                            |this| this.child(self.playback_tools(export_available).max_h_full()),
+                        ))
                         .child(
                             div()
                                 .flex_none()
@@ -1975,9 +1978,13 @@ impl Render for Player {
                                 })
                                 .when(toolbar_visible, |this| {
                                     this.child(
-                                        self.controls(fullscreen, stage_width < px(850.0), cx)
-                                            .occlude(),
-                                    )
+                                div()
+                                    .relative()
+                                    .child(self.controls(fullscreen, cx).occlude())
+                                    .when_some(self.playback_menu, |this, menu| {
+                                        this.child(self.render_playback_menu(menu, window, cx))
+                                    }),
+                            )
                                 }),
                         ),
                 )
@@ -2059,7 +2066,10 @@ impl Render for Player {
                 cx.listener(|player, _: &ExtractAudio, window, cx| player.export_audio(window, cx)),
             )
             .on_action(cx.listener(|player, _: &ExportVideo, window, cx| {
-                player.open_video_export(window, cx)
+                player.open_video_export(false, window, cx)
+            }))
+            .on_action(cx.listener(|player, _: &ExportGif, window, cx| {
+                player.open_video_export(true, window, cx)
             }))
             .on_action(cx.listener(|player, _: &ActualSize, window, cx| {
                 player.toggle_actual_size(window, cx);
@@ -2082,10 +2092,9 @@ impl Render for Player {
                     player.rotate(None, window, cx)
                 }),
             )
-            .on_action(cx.listener(|player, _: &ShowSubtitles, _, cx| {
+            .on_action(cx.listener(|player, _: &ShowSubtitles, window, cx| {
                 if player.playback.ready && player.slide.is_none() {
-                    player.subtitles_open = !player.subtitles_open;
-                    cx.notify();
+                    player.toggle_playback_menu(menus::PlaybackMenu::Subtitles, window, cx);
                 }
             }))
             .on_action(cx.listener(|player, _: &Toggle, window, cx| player.toggle(window, cx)))
@@ -2114,8 +2123,10 @@ impl Render for Player {
                 player.fullscreen_controls_until = None;
                 window.toggle_fullscreen();
             }))
-            .on_action(cx.listener(|player, _: &LeaveFullscreen, window, _| {
-                if window.is_fullscreen() {
+            .on_action(cx.listener(|player, _: &LeaveFullscreen, window, cx| {
+                if player.close_playback_menu(window) {
+                    cx.notify();
+                } else if window.is_fullscreen() {
                     player.fullscreen_controls_until = None;
                     window.toggle_fullscreen();
                 }
@@ -2126,9 +2137,6 @@ impl Render for Player {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .when(subtitle_panel_visible, |this| {
-                        this.child(self.subtitle_panel(cx))
-                    })
                     .child(
                         div()
                             .flex()
@@ -2140,7 +2148,7 @@ impl Render for Player {
                                 move |children, _, _| stage_bounds.set(children[0])
                             })
                             .when(self.sidebar_open, |this| {
-                                this.child(self.sidebar(!fullscreen && !subtitle_panel_visible, cx))
+                                this.child(self.sidebar(!fullscreen, cx))
                             }),
                     ),
             )
@@ -2232,10 +2240,12 @@ impl Render for Player {
                 this.child(self.torrent_file_panel(picker, cx))
             })
         };
-        root.when(window_controls_visible, |this| this.child(self.window_controls(window, cx)))
-            .when_some(self.settings.as_ref(), |this, settings| {
-                this.child(self.settings_panel(settings, cx))
-            })
+        root.when(window_controls_visible, |this| {
+            this.child(self.window_controls(window, cx))
+        })
+        .when_some(self.settings.as_ref(), |this, settings| {
+            this.child(self.settings_panel(settings, cx))
+        })
     }
 }
 
@@ -2311,12 +2321,22 @@ impl Player {
                     .gap_1()
                     .occlude()
                     .child(
-                        window_button(
+                        icon_button_with_size(
                             "window-topmost",
                             Icon::Pin,
-                            if self.topmost { "取消置顶" } else { "窗口置顶" },
+                            if self.topmost {
+                                "取消置顶"
+                            } else {
+                                "窗口置顶"
+                            },
+                            if self.topmost {
+                                ButtonState::ActiveTransparent
+                            } else {
+                                ButtonState::Transparent
+                            },
+                            px(16.0),
                         )
-                        .when(self.topmost, |this| this.text_color(rgb(ACCENT)))
+                        .size(px(WINDOW_BUTTON_SIZE))
                         .on_click(cx.listener(|player, _, window, cx| {
                             player.toggle_topmost(window, cx);
                         })),
@@ -2348,21 +2368,11 @@ impl Player {
             .flex_col()
             .items_center()
             .gap_1()
+            .p_1()
+            .rounded_lg()
+            .bg(gpui::rgba(0x141416b0))
             .overflow_y_scroll()
             .occlude()
-            .when(self.playback.ready && self.slide.is_none(), |this| {
-                this.child(action_button(
-                    "subtitles",
-                    Icon::Subtitles,
-                    if self.subtitles_open {
-                        "收起字幕面板 · S"
-                    } else {
-                        "展开字幕面板 · S"
-                    },
-                    ShowSubtitles,
-                    ButtonState::selected(self.subtitles_open),
-                ))
-            })
             .when(
                 self.frame.is_some() && self.playback.video && !self.album_art,
                 |this| {
@@ -2393,6 +2403,13 @@ impl Player {
                             ExportVideo,
                             ButtonState::selected(self.video_export.is_some()),
                         ))
+                        .child(action_button(
+                            "export-gif",
+                            Icon::Gif,
+                            "导出 GIF",
+                            ExportGif,
+                            true,
+                        ))
                     })
                     .when(self.slide.is_none(), |this| {
                         this.child(action_button(
@@ -2409,19 +2426,13 @@ impl Player {
                     })
                 },
             )
-            .child(action_button(
-                "open-settings",
-                Icon::Settings,
-                "设置",
-                OpenSettings,
-                true,
-            ))
     }
 }
 
 enum ButtonState {
     Default,
     Transparent,
+    ActiveTransparent,
     Selected,
     Primary,
     Disabled,
@@ -2447,7 +2458,7 @@ impl ButtonState {
     fn color(&self) -> u32 {
         match self {
             Self::Default | Self::Transparent => TEXT,
-            Self::Selected => ACCENT,
+            Self::Selected | Self::ActiveTransparent => ACCENT,
             Self::Primary => STAGE,
             Self::Disabled => 0x757271,
         }
@@ -2515,7 +2526,7 @@ fn button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::
         .text_color(rgb(color))
         .map(|this| match state {
             ButtonState::Default => this.cursor_pointer().hover(|style| style.bg(rgb(0x323032))),
-            ButtonState::Transparent => this.cursor_pointer(),
+            ButtonState::Transparent | ButtonState::ActiveTransparent => this.cursor_pointer(),
             ButtonState::Selected => this
                 .cursor_pointer()
                 .bg(rgb(SELECTED))
@@ -2601,8 +2612,13 @@ fn hover_at(bounds: Bounds<Pixels>, fraction: f64, duration: f64) -> (f64, Pixel
     )
 }
 
-fn fraction(bounds: Bounds<Pixels>, position: Point<Pixels>) -> f64 {
-    f64::from(((position.x - bounds.left()) / bounds.size.width).clamp(0.0, 1.0))
+fn slider_fraction(bounds: Bounds<Pixels>, position: Point<Pixels>, vertical: bool) -> f64 {
+    let value = if vertical {
+        (bounds.bottom() - position.y) / bounds.size.height
+    } else {
+        (position.x - bounds.left()) / bounds.size.width
+    };
+    f64::from(value.clamp(0.0, 1.0))
 }
 
 fn clock(seconds: f64) -> String {

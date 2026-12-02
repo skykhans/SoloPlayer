@@ -1,6 +1,10 @@
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -45,12 +49,15 @@ pub struct Worker {
     pub events: Receiver<Result<Event, String>>,
     cancel: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    cached_bytes: Arc<AtomicU64>,
 }
 
 impl Worker {
     pub fn start(input: Input, file_id: Option<usize>) -> std::io::Result<Self> {
         let (send, events) = mpsc::channel();
         let (cancel, stopped) = oneshot::channel();
+        let cached_bytes = Arc::new(AtomicU64::new(0));
+        let stats = cached_bytes.clone();
         let thread = thread::Builder::new()
             .name("solo-bt".into())
             .spawn(move || {
@@ -67,7 +74,7 @@ impl Worker {
                         tokio::select! {
                             biased;
                             _ = stopped => Ok(()),
-                            result = serve(input, file_id, cache.path(), &send) => result,
+                            result = serve(input, file_id, cache.path(), &send, &stats) => result,
                         }
                     })
                 };
@@ -79,6 +86,7 @@ impl Worker {
             events,
             cancel: Some(cancel),
             thread: Some(thread),
+            cached_bytes,
         })
     }
 
@@ -88,6 +96,10 @@ impl Worker {
 
     pub fn finished(&self) -> bool {
         self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    pub fn cached_bytes(&self) -> u64 {
+        self.cached_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -105,6 +117,7 @@ async fn serve(
     file_id: Option<usize>,
     cache: &Path,
     send: &mpsc::Sender<Result<Event, String>>,
+    cached_bytes: &AtomicU64,
 ) -> Result<(), String> {
     let source = match input {
         Input::File(path) => AddTorrent::from_bytes(
@@ -237,6 +250,7 @@ async fn serve(
         loop {
             interval.tick().await;
             let stats = handle.stats();
+            cached_bytes.store(stats.progress_bytes, Ordering::Relaxed);
             let next = !stats.finished
                 && stats.live.is_some_and(|live| {
                     let peers = live.snapshot.peer_stats;
@@ -244,7 +258,10 @@ async fn serve(
                 });
             if next != unavailable {
                 unavailable = next;
-                if send.send(Ok(Event::SourcesUnavailable(unavailable))).is_err() {
+                if send
+                    .send(Ok(Event::SourcesUnavailable(unavailable)))
+                    .is_err()
+                {
                     break;
                 }
             }

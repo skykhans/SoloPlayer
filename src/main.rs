@@ -21,8 +21,8 @@ use gpui::{
 };
 use player::{
     ActualSize, Back, Forward, Fullscreen, LeaveFullscreen, Mute, Next, NextChapter, Open,
-    OpenLink, PictureInPicture, Player, Previous, PreviousChapter, RotateLeft, RotateRight,
-    ShowSidebar, ShowSubtitles, Snapshot, Stop, Toggle, VolumeDown, VolumeUp,
+    OpenLink, OpenSettings, PictureInPicture, Player, Previous, PreviousChapter, RotateLeft,
+    RotateRight, ShowSidebar, ShowSubtitles, Snapshot, Stop, Toggle, VolumeDown, VolumeUp,
 };
 
 #[cfg(target_os = "macos")]
@@ -67,6 +67,15 @@ fn main() {
             KeyBinding::new(open_key, Open, None),
             KeyBinding::new(
                 if cfg!(target_os = "macos") {
+                    "cmd-,"
+                } else {
+                    "ctrl-,"
+                },
+                OpenSettings,
+                None,
+            ),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
                     "cmd-shift-o"
                 } else {
                     "ctrl-shift-o"
@@ -74,26 +83,26 @@ fn main() {
                 OpenLink,
                 None,
             ),
-            KeyBinding::new("space", Toggle, None),
-            KeyBinding::new("left", Back, None),
-            KeyBinding::new("right", Forward, None),
-            KeyBinding::new("up", VolumeUp, None),
-            KeyBinding::new("down", VolumeDown, None),
-            KeyBinding::new("m", Mute, None),
-            KeyBinding::new("f", Fullscreen, None),
-            KeyBinding::new("escape", LeaveFullscreen, None),
-            KeyBinding::new("r", RotateRight, None),
-            KeyBinding::new("shift-r", RotateLeft, None),
-            KeyBinding::new("s", ShowSubtitles, None),
-            KeyBinding::new("p", ShowSidebar, None),
-            KeyBinding::new("pageup", Previous, None),
-            KeyBinding::new("pagedown", Next, None),
-            KeyBinding::new("x", Stop, None),
-            KeyBinding::new("c", Snapshot, None),
-            KeyBinding::new("i", PictureInPicture, None),
-            KeyBinding::new("z", ActualSize, None),
-            KeyBinding::new("[", PreviousChapter, None),
-            KeyBinding::new("]", NextChapter, None),
+            KeyBinding::new("space", Toggle, Some("!HomeSearch")),
+            KeyBinding::new("left", Back, Some("!HomeSearch")),
+            KeyBinding::new("right", Forward, Some("!HomeSearch")),
+            KeyBinding::new("up", VolumeUp, Some("!HomeSearch")),
+            KeyBinding::new("down", VolumeDown, Some("!HomeSearch")),
+            KeyBinding::new("m", Mute, Some("!HomeSearch")),
+            KeyBinding::new("f", Fullscreen, Some("!HomeSearch")),
+            KeyBinding::new("escape", LeaveFullscreen, Some("!HomeSearch")),
+            KeyBinding::new("r", RotateRight, Some("!HomeSearch")),
+            KeyBinding::new("shift-r", RotateLeft, Some("!HomeSearch")),
+            KeyBinding::new("s", ShowSubtitles, Some("!HomeSearch")),
+            KeyBinding::new("p", ShowSidebar, Some("!HomeSearch")),
+            KeyBinding::new("pageup", Previous, Some("!HomeSearch")),
+            KeyBinding::new("pagedown", Next, Some("!HomeSearch")),
+            KeyBinding::new("x", Stop, Some("!HomeSearch")),
+            KeyBinding::new("c", Snapshot, Some("!HomeSearch")),
+            KeyBinding::new("i", PictureInPicture, Some("!HomeSearch")),
+            KeyBinding::new("z", ActualSize, Some("!HomeSearch")),
+            KeyBinding::new("[", PreviousChapter, Some("!HomeSearch")),
+            KeyBinding::new("]", NextChapter, Some("!HomeSearch")),
         ]);
         #[cfg(target_os = "macos")]
         {

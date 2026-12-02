@@ -5,6 +5,13 @@ use gpui::{App, InteractiveElement, StatefulInteractiveElement, Window, uniform_
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HomePage {
+    Overview,
+    Recent,
+    Files,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Queue,
     History,
@@ -35,6 +42,22 @@ pub(super) struct Thumbnails {
 }
 
 impl Thumbnails {
+    pub(super) fn cached_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|(_, image)| image.as_ref()?.as_bytes(0))
+            .map(<[u8]>::len)
+            .sum()
+    }
+
+    pub(super) fn clear(&mut self, window: &mut Window) {
+        for (_, image) in self.entries.drain(..) {
+            if let Some(image) = image {
+                let _ = window.drop_image(image);
+            }
+        }
+    }
+
     fn image(&mut self, source: &Source) -> Option<Arc<RenderImage>> {
         let index = self
             .entries
@@ -250,46 +273,248 @@ impl Player {
     }
 
     pub(super) fn home(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let count = self.library.history.len().min(4);
-        div()
-            .relative()
-            .w_full()
-            .max_w(px(720.0))
+        let search = self.home_search.read(cx).text.trim().to_lowercase();
+        let page = if search.is_empty() {
+            self.home_page
+        } else {
+            HomePage::Files
+        };
+        let rail = div()
+            .w(px(148.0))
+            .flex_none()
             .flex()
             .flex_col()
-            .gap_5()
-            .child(div().flex().flex_wrap().justify_center().gap_3().children([
-                home_button("home-open", Icon::Folder, "打开文件", Open),
-                home_button("home-photos", Icon::Album, "打开图片", OpenPhotos),
-                home_button("home-link", Icon::Link, "打开链接", OpenLink),
-            ]))
-            .when(count > 0, |this| {
-                this.child(
+            .gap_1()
+            .p_3()
+            .pt(px(TOOLBAR_HEIGHT))
+            .bg(rgb(0x171719))
+            .children(
+                [
+                    (HomePage::Overview, Icon::Home, "首页"),
+                    (HomePage::Recent, Icon::History, "最近"),
+                    (HomePage::Files, Icon::Folder, "文件"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (target, icon, label))| {
+                    let state = ButtonState::selected(page == target);
+                    let color = state.color();
+                    button(("home-page", index), state)
+                        .justify_start()
+                        .gap_2()
+                        .child(icon.element(color).size(px(17.0)))
+                        .child(label)
+                        .on_click(cx.listener(move |player, _, window, cx| {
+                            player.home_page = target;
+                            player.home_search.update(cx, |input, cx| input.clear(cx));
+                            player.focus.focus(window);
+                            cx.notify();
+                        }))
+                }),
+            );
+        let content = match page {
+            HomePage::Overview => div()
+                .id("home-overview")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(div().flex().flex_wrap().gap_2().children([
+                    home_button("home-open", Icon::Folder, "打开文件", Open),
+                    home_button("home-photos", Icon::Album, "打开图片", OpenPhotos),
+                    home_button("home-link", Icon::Link, "打开链接", OpenLink),
+                ]))
+                .child(self.home_recent(false, window, cx))
+                .into_any_element(),
+            HomePage::Recent => self.home_recent(true, window, cx).into_any_element(),
+            HomePage::Files => self.home_files(&search, cx).into_any_element(),
+        };
+        div().size_full().flex().child(rail).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .pt(px(TOOLBAR_HEIGHT))
+                .px_4()
+                .pb_3()
+                .child(
                     div()
+                        .key_context("HomeSearch")
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .child(div().font_weight(FontWeight::MEDIUM).child("最近播放"))
-                        .child(
-                            button("home-more", ButtonState::Default)
-                                .child("更多")
-                                .on_click(cx.listener(|player, _, _, cx| {
-                                    player.page = Page::History;
-                                    player.sidebar_open = true;
-                                    cx.notify();
-                                })),
-                        ),
+                        .gap_2()
+                        .max_w(px(360.0))
+                        .on_key_down(cx.listener(
+                            |player, event: &gpui::KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "escape" => player.focus.focus(window),
+                                    "v" if event.keystroke.modifiers.secondary() => {
+                                        if let Some(text) =
+                                            cx.read_from_clipboard().and_then(|item| item.text())
+                                        {
+                                            player
+                                                .home_search
+                                                .update(cx, |input, cx| input.insert(&text, cx));
+                                        }
+                                    }
+                                    _ => return,
+                                }
+                                cx.stop_propagation();
+                            },
+                        ))
+                        .child(Icon::Search.element(MUTED).size(px(17.0)))
+                        .child(self.home_search.clone()),
                 )
-                .child(div().flex().gap_2().children((0..count).map(|index| {
-                    let source = self.library.history[index].source.clone();
-                    self.load_thumbnail(&source, window, cx);
-                    let image = self.thumbnails.image(&source);
-                    div()
+                .child(content),
+        )
+    }
+
+    fn home_recent(&mut self, full: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let count = self.library.history.len();
+        let hidden = self.library.hide_recent;
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .when(!full, |this| this.mt_5())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("最近播放"))
+                    .child(
+                        button("home-hide-recent", ButtonState::Default)
+                            .child(if hidden {
+                                "显示记录"
+                            } else {
+                                "隐藏记录"
+                            })
+                            .on_click(cx.listener(|player, _, _, cx| {
+                                player.library.hide_recent = !player.library.hide_recent;
+                                player.save_library();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(!hidden && count == 0, |this| {
+                this.child(empty("已播放的媒体会出现在这里"))
+            })
+            .when(!hidden && count > 0, |this| {
+                if full {
+                    this.child(
+                        uniform_list(
+                            "home-recent-list",
+                            count,
+                            cx.processor(|player, range: std::ops::Range<usize>, window, cx| {
+                                range
+                                    .map(|index| {
+                                        let source = player.library.history[index].source.clone();
+                                        player.load_thumbnail(&source, window, cx);
+                                        let image = player.thumbnails.image(&source);
+                                        div().pb_2().max_w(px(460.0)).child(
+                                            player.history_card(index, source, image, true, cx),
+                                        )
+                                    })
+                                    .collect()
+                            }),
+                        )
                         .flex_1()
-                        .min_w_0()
-                        .max_w(px(174.0))
-                        .child(self.history_card(index, source, image, false, cx))
-                })))
+                        .min_h_0(),
+                    )
+                } else {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children((0..count.min(4)).map(|index| {
+                                let source = self.library.history[index].source.clone();
+                                self.load_thumbnail(&source, window, cx);
+                                let image = self.thumbnails.image(&source);
+                                div()
+                                    .w(px(150.0))
+                                    .max_w_full()
+                                    .child(self.history_card(index, source, image, false, cx))
+                            })),
+                    )
+                }
+            })
+    }
+
+    fn home_files(&self, search: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let mut matches: Vec<_> = self
+            .queue
+            .items
+            .iter()
+            .filter(|source| local_match(source, search))
+            .cloned()
+            .collect();
+        if !self.library.hide_recent {
+            for entry in &self.library.history {
+                if local_match(&entry.source, search)
+                    && !matches
+                        .iter()
+                        .any(|source| source.same_media(&entry.source))
+                {
+                    matches.push(entry.source.clone());
+                }
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .child(div().flex().flex_wrap().gap_2().children([
+                home_button("files-open", Icon::Folder, "打开文件", Open),
+                panel_button(
+                    "files-folder",
+                    Icon::Plus,
+                    "导入文件夹",
+                    true,
+                    cx,
+                    |player, window, cx| player.pick(Picker::Folder, window, cx),
+                ),
+            ]))
+            .when(matches.is_empty(), |this| {
+                this.child(empty(if search.is_empty() {
+                    "打开或拖入本地媒体"
+                } else {
+                    "没有匹配的本地媒体"
+                }))
+            })
+            .when(!matches.is_empty(), |this| {
+                this.child(
+                    uniform_list(
+                        "home-files",
+                        matches.len(),
+                        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|index| {
+                                    let source = matches[index].clone();
+                                    button(("file-result", index), ButtonState::Default)
+                                        .justify_start()
+                                        .gap_2()
+                                        .child(Icon::Folder.element(MUTED).size(px(16.0)))
+                                        .child(div().min_w_0().truncate().child(source.label()))
+                                        .on_click(cx.listener(move |player, _, window, cx| {
+                                            player.play_history(&source, true, window, cx)
+                                        }))
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0(),
+                )
             })
     }
 
@@ -587,6 +812,11 @@ impl Player {
             _ => unreachable!(),
         }
     }
+}
+
+fn local_match(source: &Source, search: &str) -> bool {
+    matches!(source, Source::File(path) | Source::Torrent(torrent::Input::File(path), _)
+        if search.is_empty() || path.to_string_lossy().to_lowercase().contains(search))
 }
 
 fn home_button(
