@@ -133,6 +133,7 @@ pub struct Player {
     torrent_picker: Option<torrent_picker::FilePicker>,
     torrent_sources_unavailable: bool,
     ed2k_download: Option<(ed2k::Download, f64)>,
+    stopped_ed2k_downloads: Vec<ed2k::Download>,
     resume_torrent: bool,
     stopped_torrents: Vec<torrent::Worker>,
     slide: Option<Slide>,
@@ -227,6 +228,7 @@ impl Player {
         let home_search = cx.new(|cx| links::LinkInput::new(cx.focus_handle(), "搜索本地媒体"));
         cx.observe(&home_search, |_, _, cx| cx.notify()).detach();
         let library_error = library.as_ref().err().cloned();
+        let library_path = library_path.filter(|_| library.is_ok());
         let mut library = library.unwrap_or_default();
         let saved_library = library.clone();
         if !(0.25..=8.0).contains(&library.speed) {
@@ -241,6 +243,7 @@ impl Player {
             torrent_picker: None,
             torrent_sources_unavailable: false,
             ed2k_download: None,
+            stopped_ed2k_downloads: Vec::new(),
             resume_torrent: false,
             stopped_torrents: Vec::new(),
             slide: None,
@@ -324,12 +327,13 @@ impl Player {
             player.smart = smart_subtitles::SmartSubtitles::default();
             player.torrent = None;
             player.ed2k_download = None;
+            player.stopped_ed2k_downloads.clear();
             player.stopped_torrents.clear();
             async {}
         })
         .detach();
         #[cfg(target_os = "windows")]
-        desktop::hide_window_border(window);
+        desktop::configure_window_frame(window);
         #[cfg(target_os = "macos")]
         tools::hide_window_buttons(window);
         let view = cx.weak_entity();
@@ -540,12 +544,12 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         let source = self.queue.items[index].clone();
-        self.play_source(index, source, resume, window, cx);
+        self.play_source(Some(index), source, resume, window, cx);
     }
 
     fn play_source(
         &mut self,
-        index: usize,
+        index: Option<usize>,
         source: Source,
         resume: bool,
         window: &mut Window,
@@ -570,7 +574,7 @@ impl Player {
             0.0
         };
         self.reset_media(window, cx);
-        self.queue.current = Some(index);
+        self.queue.current = index;
         self.name = Some(source.label().into());
         self.source = Some(source.clone());
         self.track_history = true;
@@ -585,7 +589,7 @@ impl Player {
                 Err(error) => Some(error.clone()),
                 Ok(_) => match torrent::Worker::start(
                     input,
-                    file.map(|file| file.id),
+                    file,
                     self.library
                         .cache_directory
                         .clone()
@@ -644,7 +648,10 @@ impl Player {
         if self.torrent_picker.take().is_some() && self.links.is_none() {
             self.focus.focus(window);
         }
-        self.ed2k_download = None;
+        if let Some((mut download, _)) = self.ed2k_download.take() {
+            download.cancel();
+            self.stopped_ed2k_downloads.push(download);
+        }
         self.slide = None;
         self.path = None;
         self.source = None;
@@ -713,32 +720,21 @@ impl Player {
             };
             let resolved =
                 Source::Torrent(input.clone(), Some(stream.files[stream.selected].clone()));
-            self.name = Some(resolved.label().into());
-            if let Some(index) = self.queue.current
-                && file.is_none()
-            {
-                let selected = if matches!(self.queue.items[index], Source::Torrent(_, None)) {
-                    self.queue.items.splice(
-                        index..=index,
-                        stream
-                            .files
-                            .into_iter()
-                            .map(|file| Source::Torrent(input.clone(), Some(file))),
-                    );
-                    index + stream.selected
-                } else {
-                    self.queue.add(resolved.clone())
-                };
-                self.queue.current = Some(selected);
-            }
             let start = if self.resume_torrent {
                 self.library.resume_position(&resolved)
             } else {
                 0.0
             };
-            self.source = Some(resolved);
             let engine = self.engine.as_ref().map_err(Clone::clone)?;
-            Media::open_torrent(engine.clone(), &stream.url, &self.library, start).map(Some)
+            let media = Media::open_torrent(engine.clone(), &stream.url, &self.library, start)?;
+            if file.is_none() {
+                self.queue.resolve_torrent(input, stream.files, &resolved);
+            } else if let Some(index) = self.queue.current {
+                self.queue.items[index] = resolved.clone();
+            }
+            self.name = Some(resolved.label().into());
+            self.source = Some(resolved);
+            Ok(Some(media))
         });
         match result {
             Ok(Some(media)) => self.media = Some(media),
@@ -766,6 +762,8 @@ impl Player {
     }
 
     fn poll_ed2k(&mut self, cx: &mut Context<Self>) {
+        self.stopped_ed2k_downloads
+            .retain(|download| !download.finished());
         let Some((download, start)) = &self.ed2k_download else {
             return;
         };
@@ -946,6 +944,7 @@ impl Player {
         if self.library.pause_when_minimized
             && self.playback.ready
             && !self.playback.paused
+            && !self.playback.ended
             && desktop::is_minimized(window)
         {
             self.toggle(window, cx);
@@ -1158,6 +1157,12 @@ impl Player {
         let playback = self.playback;
         if playback.ready {
             let replay = playback.ended && self.seek_target.is_none();
+            if replay && (!playback.seekable || playback.duration <= 0.0) {
+                if let Some(source) = self.source.clone() {
+                    self.play_source(self.queue.current, source, false, window, cx);
+                }
+                return;
+            }
             let paused = !playback.paused && !replay;
             if self.control(cx, |media| media.set_paused(paused)) {
                 self.playback.paused = paused;
@@ -1167,6 +1172,8 @@ impl Player {
                 }
             }
         } else if self.media.is_none()
+            && self.torrent.is_none()
+            && self.ed2k_download.is_none()
             && let Some(index) = self.queue.current.or_else(|| self.queue.next(1, false))
         {
             self.play_item(index, true, window, cx);
@@ -1534,6 +1541,7 @@ impl Player {
             (Icon::Play, "播放")
         };
         let photo = self.slide.is_some();
+        let timeline_top = Rc::new(Cell::new(px(0.0)));
         let play_enabled = self.playback.ready
             || self.error.is_some() && photo
             || !self.has_source() && !self.queue.items.is_empty();
@@ -1610,22 +1618,32 @@ impl Player {
                         ))
                     }),
             );
+        let menu_button = |menu, cx: &mut Context<Self>| {
+            self.playback_menu_button(menu, &timeline_top, window, cx)
+        };
+        let menu_buttons = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .when(photo, |this| this.children(self.rotation_buttons()))
+            .when(!photo, |this| {
+                this.child(menu_button(menus::PlaybackMenu::Speed, cx))
+                    .child(menu_button(menus::PlaybackMenu::Picture, cx))
+                    .child(menu_button(menus::PlaybackMenu::Subtitles, cx))
+            })
+            .child(menu_button(menus::PlaybackMenu::Queue, cx))
+            .when(!photo, |this| {
+                this.child(menu_button(menus::PlaybackMenu::Volume, cx))
+            });
         let controls = div()
+            .relative()
             .flex()
             .flex_wrap()
             .items_center()
             .ml_auto()
-            .gap_1()
-            .when(photo, |this| this.children(self.rotation_buttons()))
-            .when(!photo, |this| {
-                this.child(self.playback_menu_button(menus::PlaybackMenu::Speed, window, cx))
-                    .child(self.playback_menu_button(menus::PlaybackMenu::Picture, window, cx))
-                    .child(self.playback_menu_button(menus::PlaybackMenu::Subtitles, window, cx))
-            })
-            .child(self.playback_menu_button(menus::PlaybackMenu::Queue, window, cx))
-            .when(!photo, |this| {
-                this.child(self.playback_menu_button(menus::PlaybackMenu::Volume, window, cx))
-            })
+            .gap_x_1()
+            .child(menu_buttons)
             .child(action_button(
                 "playback-settings",
                 Icon::Settings,
@@ -1647,7 +1665,8 @@ impl Player {
                 },
                 Fullscreen,
                 ButtonState::selected(fullscreen),
-            ));
+            ))
+            .children(self.right_aligned_playback_menu(&timeline_top, window, cx));
         div()
             .flex()
             .flex_col()
@@ -1660,6 +1679,14 @@ impl Player {
                 gpui::linear_color_stop(gpui::rgba(0x09090a00), 0.0),
                 gpui::linear_color_stop(gpui::rgba(0x09090aed), 1.0),
             ))
+            .child(
+                canvas(
+                    move |bounds, _, _| timeline_top.set(bounds.top()),
+                    |_, (), _, _| {},
+                )
+                .h_0()
+                .flex_none(),
+            )
             .when(!photo, |this| this.child(self.timeline(cx)))
             .child(
                 div()
@@ -1892,14 +1919,7 @@ impl Render for Player {
                 let drag_area = drag_area.on_mouse_down(MouseButton::Left, |_, window, _| {
                     tools::start_window_drag(window);
                 });
-                this.child(drag_area.when(self.has_source(), |this| {
-                    this.bg(gpui::linear_gradient(
-                        0.0,
-                        gpui::linear_color_stop(gpui::rgba(0x09090a00), 0.0),
-                        gpui::linear_color_stop(gpui::rgba(0x09090ac0), 1.0),
-                    ))
-                }))
-                .when(self.has_source(), |this| {
+                this.child(drag_area).when(self.has_source(), |this| {
                     this.child(
                         action_button(
                             "return-home",
@@ -1957,21 +1977,7 @@ impl Render for Player {
                                     )
                                 })
                                 .when(toolbar_visible, |this| {
-                                    this.child(
-                                        div()
-                                            .relative()
-                                            .child(self.controls(fullscreen, window, cx).occlude())
-                                            .when_some(
-                                                self.playback_menu.filter(|menu| {
-                                                    menu.button_popup_width().is_none()
-                                                }),
-                                                |this, menu| {
-                                                    this.child(
-                                                        self.render_playback_menu(menu, window, cx),
-                                                    )
-                                                },
-                                            ),
-                                    )
+                                    this.child(self.controls(fullscreen, window, cx).occlude())
                                 }),
                         ),
                 )
@@ -2388,10 +2394,7 @@ impl Player {
             .when(
                 self.frame.is_some() && self.playback.video && !self.album_art,
                 |this| {
-                    this.when(self.slide.is_none(), |this| {
-                        this.children(self.rotation_buttons().map(tool))
-                    })
-                    .child(tool(action_button(
+                    this.child(tool(action_button(
                         "snapshot",
                         Icon::Camera,
                         "保存截图",

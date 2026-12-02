@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -12,7 +13,7 @@ use std::{
 use gpui::http_client::Url;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, Session,
-    SessionOptions,
+    SessionOptions, ValidatedTorrentMetaV1Info,
     http_api::{HttpApi, HttpApiOptions},
 };
 use librqbit_dualstack_sockets::{BindOpts, TcpListener};
@@ -55,7 +56,7 @@ pub struct Worker {
 impl Worker {
     pub fn start(
         input: Input,
-        file_id: Option<usize>,
+        requested_file: Option<File>,
         cache_directory: PathBuf,
     ) -> std::io::Result<Self> {
         let (send, events) = mpsc::channel();
@@ -78,7 +79,7 @@ impl Worker {
                         tokio::select! {
                             biased;
                             _ = stopped => Ok(()),
-                            result = serve(input, file_id, cache.path(), &send, &stats) => result,
+                            result = serve(input, requested_file, cache.path(), &send, &stats) => result,
                         }
                     })
                 };
@@ -116,9 +117,32 @@ impl Drop for Worker {
     }
 }
 
+fn playable_files(
+    info: &ValidatedTorrentMetaV1Info<impl AsRef<[u8]>>,
+    info_hash: &str,
+    only_files: Option<&HashSet<usize>>,
+) -> Vec<File> {
+    info.iter_file_details()
+        .enumerate()
+        .filter(|(id, details)| {
+            details.len > 0
+                && !details.attrs().padding
+                && only_files.is_none_or(|files| files.contains(id))
+        })
+        .filter_map(|(id, details)| {
+            let name = details.filename.to_string();
+            crate::library::is_audio_video(Path::new(&name)).then(|| File {
+                info_hash: info_hash.to_owned(),
+                id,
+                name,
+            })
+        })
+        .collect()
+}
+
 async fn serve(
     input: Input,
-    file_id: Option<usize>,
+    requested_file: Option<File>,
     cache: &Path,
     send: &mpsc::Sender<Result<Event, String>>,
     cached_bytes: &AtomicU64,
@@ -158,21 +182,21 @@ async fn serve(
         return Err("BT 引擎未返回种子文件列表".into());
     };
     let info_hash = list.info_hash.as_string();
-    let files: Vec<_> = list
-        .info
-        .iter_file_details()
-        .enumerate()
-        .filter_map(|(id, details)| {
-            let name = details.filename.to_string();
-            (details.len > 0 && crate::library::is_audio_video(Path::new(&name))).then(|| File {
-                info_hash: info_hash.clone(),
-                id,
-                name,
-            })
-        })
-        .collect();
-    let file_id = match (file_id, files.as_slice()) {
-        (Some(id), _) => id,
+    if let Some(file) = &requested_file
+        && file.info_hash != info_hash
+    {
+        return Err("种子已更换，请重新打开种子文件或链接".into());
+    }
+    let only_files = list
+        .only_files
+        .filter(|_| requested_file.is_none())
+        .map(|files| files.into_iter().collect::<HashSet<_>>());
+    let files = playable_files(&list.info, &info_hash, only_files.as_ref());
+    let file_id = match (requested_file, files.as_slice()) {
+        (Some(file), _) => file.id,
+        (None, []) if only_files.is_some() => {
+            return Err("磁力链接所选文件中没有可播放的音视频".into());
+        }
         (None, []) => return Err("种子中没有可播放的音视频".into()),
         (None, [file]) => file.id,
         (None, _) => {
@@ -276,5 +300,29 @@ async fn serve(
             result.map_err(|error| format!("BT 本地串流中断 · {error:#}"))
         }
         () = watch_sources => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playable_files_skip_padding_without_renumbering_magnet_selection() {
+        let bytes = b"d4:infod5:filesl\
+            d4:attr1:p6:lengthi2e4:pathl7:pad.mp4ee\
+            d6:lengthi3e4:pathl8:clip.mp4ee\
+            d6:lengthi4e4:pathl9:extra.waveee\
+            4:name7:fixture12:piece lengthi16384e6:pieces20:00000000000000000000ee";
+        let torrent = librqbit::torrent_from_bytes(bytes).unwrap();
+        let info_hash = torrent.info_hash.as_string();
+        let info = torrent.info.data.validate().unwrap();
+        let files = playable_files(&info, &info_hash, None);
+        let ids = files.iter().map(|file| file.id).collect::<Vec<_>>();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(
+            playable_files(&info, &info_hash, Some(&HashSet::from([0, 2]))),
+            [files[1].clone()]
+        );
     }
 }

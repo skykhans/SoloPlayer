@@ -82,12 +82,9 @@ impl Player {
         };
         let input = self.links.as_ref().unwrap();
         let text = input.update(cx, |input, cx| {
-            if replace {
-                input.anchor = 0;
-                input.caret = input.text.len();
-            }
+            let range = replace.then(|| 0..input.text.encode_utf16().count());
             input.focus.focus(window);
-            input.replace_text_in_range(None, text.trim(), window, cx);
+            input.replace_text_in_range(range, text.trim(), window, cx);
             input.text.trim().to_owned()
         });
         if Source::from_link(&text).is_some() {
@@ -118,7 +115,7 @@ impl Player {
         self.remember_link(text);
         self.close_links(window, cx);
         let index = self.queue.add(source.clone());
-        self.play_source(index, source, true, window, cx);
+        self.play_source(Some(index), source, true, window, cx);
     }
 
     pub(super) fn link_panel(

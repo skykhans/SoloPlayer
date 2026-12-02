@@ -1,4 +1,4 @@
-use gpui::{AnchoredPositionMode, Corner, KeyDownEvent, anchored, relative};
+use gpui::{AvailableSpace, KeyDownEvent, relative};
 
 use super::*;
 
@@ -12,7 +12,7 @@ pub(super) enum PlaybackMenu {
 }
 
 impl PlaybackMenu {
-    pub(super) fn button_popup_width(self) -> Option<Pixels> {
+    fn button_popup_width(self) -> Option<Pixels> {
         match self {
             Self::Speed => Some(px(184.0)),
             Self::Volume => Some(px(68.0)),
@@ -20,6 +20,8 @@ impl PlaybackMenu {
         }
     }
 }
+
+const PLAYBACK_MENU_GAP: Pixels = px(8.0);
 
 const PICTURE_RATIOS: [(AspectRatio, &str); 6] = [
     (AspectRatio::Original, "原始"),
@@ -55,6 +57,7 @@ impl Player {
     pub(super) fn playback_menu_button(
         &self,
         menu: PlaybackMenu,
+        timeline_top: &Rc<Cell<Pixels>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -90,37 +93,86 @@ impl Player {
                 player.toggle_playback_menu(menu, window, cx);
             }))
         });
-        if enabled
-            && self.playback_menu == Some(menu)
-            && let Some(width) = menu.button_popup_width()
-        {
+        if enabled && self.playback_menu == Some(menu) && menu.button_popup_width().is_some() {
             trigger.relative().child(
-                div().absolute().top_0().left(relative(0.5)).child(
-                    anchored()
-                        .position_mode(AnchoredPositionMode::Local)
-                        .anchor(Corner::BottomLeft)
-                        .offset(point(-width / 2.0, -px(8.0)))
-                        .snap_to_window()
-                        .child(self.render_playback_menu(menu, window, cx)),
-                ),
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(relative(0.5))
+                    .child(self.playback_popup(menu, timeline_top.clone(), window, cx)),
             )
         } else {
             trigger
         }
     }
 
-    pub(super) fn render_playback_menu(
+    pub(super) fn right_aligned_playback_menu(
         &self,
-        menu: PlaybackMenu,
+        timeline_top: &Rc<Cell<Pixels>>,
         window: &Window,
         cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let menu = self
+            .playback_menu
+            .filter(|menu| menu.button_popup_width().is_none())?;
+        Some(
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .child(self.playback_popup(menu, timeline_top.clone(), window, cx)),
+        )
+    }
+
+    fn playback_popup(
+        &self,
+        menu: PlaybackMenu,
+        timeline_top: Rc<Cell<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let button_width = menu.button_popup_width();
+        let viewport = window.viewport_size();
+        let mut stage_width = viewport.width;
+        if self.sidebar_open {
+            stage_width -= px(SIDEBAR_WIDTH);
+        }
+        let width = button_width.unwrap_or_else(|| px(356.0).min(stage_width - px(32.0)));
+        let stage_height = self.stage_bounds.get().size.height.min(viewport.height);
+        let menu_element = self.render_playback_menu(menu, width, cx);
+        canvas(
+            move |bounds, window, cx| {
+                // The timeline stays above the controls, even when the buttons wrap.
+                let bottom = timeline_top.get() - PLAYBACK_MENU_GAP;
+                let max_height = (stage_height - px(134.0)).max(px(168.0)).min(bottom);
+                let mut popup = menu_element
+                    .max_h(max_height)
+                    .when(menu == PlaybackMenu::Subtitles, |this| {
+                        this.h(max_height.min(px(276.0)))
+                    })
+                    .into_any_element();
+                let popup_size = popup.layout_as_root(AvailableSpace::min_size(), window, cx);
+                let left = bounds.left()
+                    - if button_width.is_some() {
+                        width / 2.0
+                    } else {
+                        width
+                    };
+                let left = left.min(viewport.width - width).max(px(0.0));
+                popup.prepaint_at(point(left.round(), bottom - popup_size.height), window, cx);
+                popup
+            },
+            |_, mut popup, window, cx| popup.paint(window, cx),
+        )
+        .size_0()
+    }
+
+    fn render_playback_menu(
+        &self,
+        menu: PlaybackMenu,
+        width: Pixels,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let height = self
-            .stage_bounds
-            .get()
-            .size
-            .height
-            .min(window.viewport_size().height);
         let content = match menu {
             PlaybackMenu::Speed => self.speed_menu(cx).into_any_element(),
             PlaybackMenu::Picture => self.picture_menu(cx).into_any_element(),
@@ -146,19 +198,13 @@ impl Player {
                 ))
                 .into_any_element(),
         };
-        let button_width = menu.button_popup_width();
-        let max_height = (height - px(134.0)).max(px(168.0));
         div()
             .id("playback-menu")
             .flex_none()
-            .when(button_width.is_none(), |this| {
-                this.absolute().right_4().bottom_full().mb_2()
-            })
-            .max_h(max_height)
-            .w(button_width.unwrap_or(px(356.0)))
+            .w(width)
             .occlude()
             .when(menu == PlaybackMenu::Subtitles, |this| {
-                this.h(max_height.min(px(276.0))).overflow_hidden()
+                this.overflow_hidden()
             })
             .when(menu != PlaybackMenu::Subtitles, |this| {
                 this.overflow_y_scroll()

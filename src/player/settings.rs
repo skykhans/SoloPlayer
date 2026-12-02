@@ -85,6 +85,12 @@ impl Player {
         cx.notify();
     }
 
+    pub(super) fn cache_settings_open(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| settings.page == Page::Cache)
+    }
+
     fn capture_shortcut(&mut self, id: &str, stroke: &Keystroke, cx: &mut Context<Self>) {
         let settings = self.settings.as_mut().unwrap();
         if stroke.key == "escape" {
@@ -394,7 +400,7 @@ impl Player {
             .torrent
             .as_ref()
             .map_or(0, torrent::Worker::cached_bytes);
-        let clearable = self.torrent.is_some() || !self.stopped_torrents.is_empty();
+        let clearable = self.torrent.is_some();
         div()
             .flex()
             .flex_col()
@@ -474,7 +480,6 @@ impl Player {
                 settings.focus.focus(window);
             }
         }
-        self.stopped_torrents.clear();
     }
 
     fn choose_settings_directory(

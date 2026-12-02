@@ -19,20 +19,13 @@ pub struct Match {
     pub language: String,
     #[serde(default)]
     pub moviehash_match: bool,
-    files: Vec<SubtitleFile>,
+    pub files: Vec<SubtitleFile>,
 }
 
 #[derive(Deserialize)]
-struct SubtitleFile {
-    file_id: u64,
-    file_name: String,
-}
-
-impl Match {
-    pub fn file(&self) -> Option<(u64, &str)> {
-        let file = self.files.first()?;
-        (self.files.len() == 1).then_some((file.file_id, file.file_name.as_str()))
-    }
+pub struct SubtitleFile {
+    pub file_id: u64,
+    pub file_name: String,
 }
 
 #[derive(Deserialize)]
@@ -196,7 +189,7 @@ impl Service {
             .data
             .into_iter()
             .map(|result| result.attributes)
-            .filter(|result| result.file().is_some())
+            .filter(|result| !result.files.is_empty())
             .collect())
     }
 }

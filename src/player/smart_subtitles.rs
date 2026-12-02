@@ -7,7 +7,7 @@ pub(super) struct SmartSubtitles {
     pub(super) output: speech::Output,
     pub(super) translation: speech::Translation,
     whisper: Option<WhisperServer>,
-    live: bool,
+    previous_subtitle_visibility: Option<bool>,
     loading: Option<Job>,
     stopped: Vec<Job>,
     chunks: Vec<(u64, Vec<Cue>)>,
@@ -17,15 +17,15 @@ pub(super) struct SmartSubtitles {
 
 impl SmartSubtitles {
     pub(super) fn live(&self) -> bool {
-        self.live
+        self.previous_subtitle_visibility.is_some()
     }
 
     pub fn busy(&self) -> bool {
-        self.live || self.loading.is_some()
+        self.live() || self.loading.is_some()
     }
 
     pub fn cancel(&mut self) {
-        self.live = false;
+        self.previous_subtitle_visibility = None;
         self.error = None;
         self.invalidate();
     }
@@ -92,7 +92,7 @@ impl Player {
                 self.subtitle_failed(error, cx);
                 return;
             }
-            self.smart.live = true;
+            self.smart.previous_subtitle_visibility = Some(self.subtitle_visible);
             self.subtitle_visible = true;
         } else if let Err(error) = self.start_speech_job(source, Scope::Batch) {
             self.smart.error = Some(error);
@@ -101,13 +101,15 @@ impl Player {
     }
 
     fn stop_smart_subtitles(&mut self, cx: &mut Context<Self>) {
-        let live = self.smart.live;
+        let previous_visibility = self.smart.previous_subtitle_visibility;
         self.smart.cancel();
-        if live
-            && let Some(media) = &self.media
-            && let Err(error) = media.show_subtitles(self.subtitle_visible)
-        {
-            self.subtitle_failed(error, cx);
+        if let Some(visible) = previous_visibility {
+            self.subtitle_visible = visible;
+            if let Some(media) = &self.media
+                && let Err(error) = media.show_subtitles(visible)
+            {
+                self.subtitle_failed(error, cx);
+            }
         }
         cx.notify();
     }
@@ -123,7 +125,7 @@ impl Player {
     }
 
     pub(super) fn smart_seek(&mut self) {
-        if self.smart.live {
+        if self.smart.live() {
             self.smart.invalidate();
         }
     }
@@ -165,7 +167,7 @@ impl Player {
             }
             cx.notify();
         }
-        if !self.smart.live
+        if !self.smart.live()
             || self.smart.loading.is_some()
             || !self.smart.stopped.is_empty()
             || self.drag == Some(Slider::Progress)
@@ -200,9 +202,9 @@ impl Player {
         let enabled = ready && !busy && !self.online_subtitles.busy() && !self.subtitle_loading();
         let status = if let Some(error) = &self.smart.error {
             Some(error.as_str())
-        } else if busy && !self.smart.live {
+        } else if busy && !self.smart.live() {
             Some("正在生成字幕…")
-        } else if self.smart.live {
+        } else if self.smart.live() {
             Some(if self.smart.loading.is_some() {
                 "正在预读智能字幕…"
             } else {
@@ -263,7 +265,7 @@ impl Player {
                     .when(busy, |this| {
                         this.child(
                             button("speech-stop", ButtonState::Default)
-                                .child(if self.smart.live {
+                                .child(if self.smart.live() {
                                     "停止实时字幕"
                                 } else {
                                     "取消识别"

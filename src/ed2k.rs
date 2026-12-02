@@ -3,7 +3,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -66,7 +66,7 @@ impl Link {
 
 pub struct Download {
     pub result: Receiver<Result<PathBuf, String>>,
-    cancel: Sender<()>,
+    cancel: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -92,15 +92,23 @@ impl Download {
             .map_err(|error| format!("无法启动 eD2k 下载 · {error}"))?;
         Ok(Self {
             result,
-            cancel,
+            cancel: Some(cancel),
             thread: Some(thread),
         })
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.take();
+    }
+
+    pub fn finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
-        let _ = self.cancel.send(());
+        self.cancel();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -115,7 +123,7 @@ fn wait_for_file(
     let path = incoming.join(&link.name);
     let mut submitted = false;
     loop {
-        if stopped.try_recv().is_ok() {
+        if stopped.try_recv() != Err(TryRecvError::Empty) {
             return Ok(None);
         }
         match File::open(&path) {
@@ -156,6 +164,9 @@ fn wait_for_file(
 }
 
 fn submit(link: &Link, stopped: &Receiver<()>) -> Result<bool, String> {
+    if stopped.try_recv() != Err(TryRecvError::Empty) {
+        return Ok(false);
+    }
     let output = tempfile::tempfile().map_err(|error| error.to_string())?;
     let mut command = Command::new("amulecmd");
     #[cfg(windows)]
@@ -213,7 +224,7 @@ fn hash_file(
     let mut buffer = vec![0; remaining.min(PART_SIZE as u64) as usize];
     let mut aggregate = Md4::new();
     loop {
-        if stopped.try_recv().is_ok() {
+        if stopped.try_recv() != Err(TryRecvError::Empty) {
             return Ok(None);
         }
         let length = remaining.min(PART_SIZE as u64) as usize;

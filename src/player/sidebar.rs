@@ -38,7 +38,7 @@ const THUMBNAIL_CACHE_SIZE: usize = 64;
 #[derive(Default)]
 pub(super) struct Thumbnails {
     entries: VecDeque<(Source, Option<Arc<RenderImage>>)>,
-    loading: bool,
+    loading: Option<gpui::Task<()>>,
 }
 
 impl Thumbnails {
@@ -51,6 +51,7 @@ impl Thumbnails {
     }
 
     pub(super) fn clear(&mut self, window: &mut Window) {
+        self.loading = None;
         for (_, image) in self.entries.drain(..) {
             if let Some(image) = image {
                 let _ = window.drop_image(image);
@@ -618,15 +619,17 @@ impl Player {
     }
 
     fn load_thumbnail(&mut self, source: &Source, window: &Window, cx: &mut Context<Self>) {
-        if self.thumbnails.loading || self.thumbnails.contains(source) {
+        if self.cache_settings_open()
+            || self.thumbnails.loading.is_some()
+            || self.thumbnails.contains(source)
+        {
             return;
         }
         let Source::File(path) = source else { return };
         let path = path.clone();
         let source = source.clone();
         let engine = self.engine.as_ref().ok().cloned();
-        self.thumbnails.loading = true;
-        cx.spawn_in(window, async move |view, cx| {
+        self.thumbnails.loading = Some(cx.spawn_in(window, async move |view, cx| {
             let image = cx
                 .background_executor()
                 .spawn(async move {
@@ -641,16 +644,16 @@ impl Player {
                 })
                 .await;
             let _ = view.update_in(cx, |player, window, cx| {
-                player.thumbnails.loading = false;
+                player.thumbnails.loading = None;
                 player.thumbnails.insert(source, image, window);
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn capture_stream_thumbnail(&mut self, frame: &VideoFrame, window: &mut Window) {
-        if let Some(source) = &self.source
+        if !self.cache_settings_open()
+            && let Some(source) = &self.source
             && !matches!(source, Source::File(_))
             && !self.thumbnails.contains(source)
         {
@@ -852,7 +855,11 @@ impl Player {
             return;
         }
         let index = self.queue.add(source.clone());
-        self.play_item(index, resume, window, cx);
+        if matches!(source, Source::Torrent(..)) {
+            self.play_source(Some(index), source.clone(), resume, window, cx);
+        } else {
+            self.play_item(index, resume, window, cx);
+        }
     }
 
     pub(super) fn quick_queue(&self, cx: &mut Context<Self>) -> gpui::Div {

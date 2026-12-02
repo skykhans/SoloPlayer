@@ -1,10 +1,12 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
 };
 
+use percent_encoding::percent_decode_str;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -50,10 +52,18 @@ impl Source {
                     })?;
                 Some(Self::Torrent(crate::torrent::Input::Url(url), None))
             }
-            "http" | "https" if url.has_host() && is_torrent(Path::new(url.path())) => {
-                Some(Self::Torrent(crate::torrent::Input::Url(url), None))
+            "http" | "https" if url.has_host() => {
+                let torrent = url_file_name(&url).is_some_and(|name| {
+                    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+                        !stem.is_empty() && extension.eq_ignore_ascii_case("torrent")
+                    })
+                });
+                if torrent {
+                    Some(Self::Torrent(crate::torrent::Input::Url(url), None))
+                } else {
+                    Some(Self::Remote(url))
+                }
             }
-            "http" | "https" if url.has_host() => Some(Self::Remote(url)),
             _ => None,
         }
     }
@@ -101,11 +111,15 @@ impl Source {
     }
 }
 
+fn url_file_name(url: &Url) -> Option<Cow<'_, str>> {
+    let name = url.path_segments()?.rfind(|part| !part.is_empty())?;
+    Some(percent_decode_str(name).decode_utf8_lossy())
+}
+
 fn url_label(url: &Url) -> String {
-    url.path_segments()
-        .and_then(|segments| segments.filter(|part| !part.is_empty()).next_back())
-        .unwrap_or_else(|| url.host_str().unwrap_or_default())
-        .to_owned()
+    url_file_name(url)
+        .unwrap_or_else(|| Cow::Borrowed(url.host_str().unwrap_or_default()))
+        .into_owned()
 }
 
 fn is_torrent(path: &Path) -> bool {
@@ -190,14 +204,37 @@ pub struct Queue {
 
 impl Queue {
     pub fn add(&mut self, source: Source) -> usize {
-        if let Some(index) = self.items.iter().position(|item| {
-            item.same_media(&source)
-                || matches!((&source, item), (Source::Torrent(input, None), Source::Torrent(other, _)) if input == other)
-        }) {
+        if let Some(index) = self.items.iter().position(|item| item.same_media(&source)) {
             return index;
         }
         self.items.push(source);
         self.items.len() - 1
+    }
+
+    pub fn resolve_torrent(
+        &mut self,
+        input: &crate::torrent::Input,
+        files: Vec<crate::torrent::File>,
+        selected: &Source,
+    ) {
+        let Some(index) = self.current else {
+            return;
+        };
+        let mut new_items = Vec::new();
+        for file in files {
+            let item = Source::Torrent(input.clone(), Some(file));
+            if let Some(existing) = self
+                .items
+                .iter_mut()
+                .find(|source| source.same_media(&item))
+            {
+                *existing = item;
+            } else {
+                new_items.push(item);
+            }
+        }
+        self.items.splice(index..=index, new_items);
+        self.current = self.items.iter().position(|item| item.same_media(selected));
     }
 
     pub fn next(&self, direction: isize, automatic: bool) -> Option<usize> {
@@ -416,7 +453,12 @@ impl Library {
     pub fn resume_position(&self, source: &Source) -> f64 {
         self.history
             .iter()
-            .find(|entry| entry.source.same_media(source) && entry.seconds < entry.duration)
+            .find(|entry| {
+                entry.source.same_media(source)
+                    && entry.seconds.is_finite()
+                    && entry.seconds > 0.0
+                    && (entry.duration == 0.0 || entry.seconds < entry.duration)
+            })
             .map_or(0.0, |entry| entry.seconds)
     }
 
@@ -478,6 +520,55 @@ mod tests {
     }
 
     #[test]
+    fn reopening_torrent_preserves_queue_order_and_merges_existing_files() {
+        let input = crate::torrent::Input::File("episodes.torrent".into());
+        let seed = Source::Torrent(input.clone(), None);
+        let first = Source::File("before.mp3".into());
+        let last = Source::File("after.mp3".into());
+        let torrent_files = |info_hash: &str| {
+            [0, 2].map(|id| crate::torrent::File {
+                info_hash: info_hash.into(),
+                id,
+                name: format!("episode-{id}.mp4"),
+            })
+        };
+        let sources = |files: [crate::torrent::File; 2]| {
+            files.map(|file| Source::Torrent(input.clone(), Some(file)))
+        };
+        let files = torrent_files("old");
+        let [episode_a, episode_b] = sources(files.clone());
+        let mut queue = Queue::default();
+        queue.add(first.clone());
+        queue.current = Some(queue.add(seed.clone()));
+        queue.add(last.clone());
+
+        queue.resolve_torrent(&input, files.to_vec(), &episode_b);
+        let expected = vec![first, episode_a.clone(), episode_b, last];
+        assert_eq!(queue.items, expected);
+        assert_eq!(queue.current, Some(2));
+
+        queue.current = Some(queue.add(seed.clone()));
+        queue.resolve_torrent(&input, files.to_vec(), &episode_a);
+        assert_eq!(queue.items, expected);
+        assert_eq!(queue.current, Some(1));
+
+        let replaced = torrent_files("new");
+        let [episode_c, episode_d] = sources(replaced.clone());
+        queue.current = Some(queue.add(seed.clone()));
+        queue.resolve_torrent(&input, replaced.to_vec(), &episode_d);
+        let expected = [expected, vec![episode_c, episode_d.clone()]].concat();
+        assert_eq!(queue.items, expected);
+        assert_eq!(queue.current, Some(5));
+
+        let pending = queue.add(seed);
+        queue.current = Some(pending);
+        queue.remove(pending);
+        queue.resolve_torrent(&input, replaced.to_vec(), &episode_d);
+        assert_eq!(queue.items, expected);
+        assert_eq!(queue.current, None);
+    }
+
+    #[test]
     fn playback_modes_distinguish_end_of_media_from_manual_navigation() {
         let mut queue = Queue {
             items: ["first.mp3", "second.mp4", "third.flac"]
@@ -519,9 +610,11 @@ mod tests {
         library.play_order = PlayOrder::Single;
 
         let entry = Source::from_link("https://example.com/audio.flac").unwrap();
+        let unknown_duration = Source::from_link("https://example.com/stream").unwrap();
         library
             .pasted_links
             .push("https://example.com/audio.flac".into());
+        library.record(&unknown_duration, 36.0, 0.0);
         library.record(&entry, 52.0, 120.0);
         library.record(&episode, 0.0, 80.0);
         let folder = tempfile::tempdir().unwrap();
@@ -531,6 +624,7 @@ mod tests {
         assert_eq!(restored, library);
         assert_eq!(restored.resume_position(&episode), 0.0);
         assert_eq!(restored.resume_position(&entry), 52.0);
+        assert_eq!(restored.resume_position(&unknown_duration), 36.0);
     }
 
     #[test]
@@ -540,6 +634,31 @@ mod tests {
         assert!(matches!(source, Source::Torrent(_, None)));
         assert_eq!(Source::from_link(&format!(" {magnet}， ")), Some(source));
         assert!(Source::from_link("magnet:?xt=urn:btih:invalid").is_none());
+    }
+
+    #[test]
+    fn remote_links_use_the_decoded_final_url_segment() {
+        let source = Source::from_link(
+            "https://example.com/videos/%E7%94%B5%E5%BD%B1%20a%2Fb%5Cc.mp4?token=ignored",
+        )
+        .unwrap();
+        assert_eq!(source.label(), "电影 a/b\\c.mp4");
+
+        let seed_url = "http://example.com/videos/season%2Fepisode%2E%74oRrEnT/?token=ignored";
+        let seed = Source::from_link(seed_url).unwrap();
+        assert_eq!(seed.label(), "season/episode.toRrEnT");
+        assert_eq!(
+            seed,
+            Source::Torrent(
+                crate::torrent::Input::Url(Url::parse(seed_url).unwrap()),
+                None
+            )
+        );
+        assert!(matches!(
+            Source::from_link("https://example.com/episode.torrent%2F"),
+            Some(Source::Remote(_))
+        ));
+        assert!(Source::from_link("ftp://example.com/episode%2Etorrent").is_none());
     }
 
     #[test]

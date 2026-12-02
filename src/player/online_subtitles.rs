@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::future::Future;
+
+use tokio::sync::oneshot;
 
 use super::*;
 use crate::online_subtitles::{self, Match};
@@ -6,7 +8,7 @@ use crate::online_subtitles::{self, Match};
 #[derive(Default)]
 pub(super) struct Search {
     matches: Vec<Match>,
-    task: Option<gpui::Task<()>>,
+    task: Option<(oneshot::Sender<()>, gpui::Task<()>)>,
     status: Option<Result<String, String>>,
 }
 
@@ -19,31 +21,26 @@ impl Search {
 impl Player {
     fn search_subtitles(&mut self, cx: &mut Context<Self>) {
         let file_name = self.source.as_ref().map(Source::label).unwrap_or_default();
-        let stem = Path::new(&file_name)
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&file_name)
-            .to_owned();
         let title = self
             .metadata
             .title
             .clone()
             .filter(|title| !title.trim().is_empty() && title != &file_name)
-            .unwrap_or_else(|| search_title(&stem));
+            .unwrap_or_else(|| search_title(&file_name));
         let language = self.library.subtitle_language.clone();
         let path = self.path.clone();
         self.subtitle_status = SubtitleStatus::Idle;
         self.online_subtitles.matches.clear();
         self.online_subtitles.status = Some(Ok(format!("正在搜索字幕 · {title}")));
-        self.online_subtitles.task = Some(cx.spawn(async move |view, cx| {
+        let (active, cancelled) = oneshot::channel();
+        let task = cx.spawn(async move |view, cx| {
             let response = cx
                 .background_executor()
                 .spawn(async move {
-                    runtime()?.block_on(online_subtitles::search(
-                        &title,
-                        &language,
-                        path.as_deref(),
-                    ))
+                    run_request(
+                        cancelled,
+                        online_subtitles::search(&title, &language, path.as_deref()),
+                    )
                 })
                 .await;
             let _ = view.update(cx, |player, cx| {
@@ -59,17 +56,19 @@ impl Player {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.online_subtitles.task = Some((active, task));
         cx.notify();
     }
 
     fn download_subtitle(&mut self, id: u64, name: String, cx: &mut Context<Self>) {
         self.subtitle_status = SubtitleStatus::Idle;
         self.online_subtitles.status = Some(Ok(format!("正在获取字幕 · {name}")));
-        self.online_subtitles.task = Some(cx.spawn(async move |view, cx| {
+        let (active, cancelled) = oneshot::channel();
+        let task = cx.spawn(async move |view, cx| {
             let response = cx
                 .background_executor()
-                .spawn(async move { runtime()?.block_on(online_subtitles::download(id)) })
+                .spawn(async move { run_request(cancelled, online_subtitles::download(id)) })
                 .await;
             let _ = view.update(cx, |player, cx| {
                 player.online_subtitles.task = None;
@@ -80,7 +79,8 @@ impl Player {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.online_subtitles.task = Some((active, task));
         cx.notify();
     }
 
@@ -116,55 +116,74 @@ impl Player {
             })
             .when(!self.online_subtitles.matches.is_empty(), |this| {
                 this.child(
-                    div().children(self.online_subtitles.matches.iter().filter_map(|result| {
-                        let (id, name) = result.file()?;
-                        let label = if result.release.is_empty() {
-                            name
-                        } else {
-                            &result.release
-                        };
-                        let name = name.to_owned();
-                        Some(
-                            button(("online-subtitle", id as usize), enabled.into())
-                                .w_full()
-                                .justify_start()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(format!("{} · {label}", result.language)),
-                                )
-                                .when(result.moviehash_match, |this| {
-                                    this.child(
+                    div().children(
+                        self.online_subtitles
+                            .matches
+                            .iter()
+                            .flat_map(|result| result.files.iter().map(move |file| (result, file)))
+                            .map(|(result, file)| {
+                                let id = file.file_id;
+                                let label = if result.files.len() == 1 && !result.release.is_empty()
+                                {
+                                    &result.release
+                                } else {
+                                    &file.file_name
+                                };
+                                let name = file.file_name.clone();
+                                button(("online-subtitle", id as usize), enabled.into())
+                                    .w_full()
+                                    .justify_start()
+                                    .gap_2()
+                                    .child(
                                         div()
-                                            .flex_none()
-                                            .text_xs()
-                                            .text_color(rgb(ACCENT))
-                                            .child("文件匹配"),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("{} · {label}", result.language)),
                                     )
-                                })
-                                .when(enabled, |this| {
-                                    this.on_click(cx.listener(move |player, _, _, cx| {
-                                        player.download_subtitle(id, name.clone(), cx);
-                                    }))
-                                }),
-                        )
-                    })),
+                                    .when(result.moviehash_match, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(rgb(ACCENT))
+                                                .child("文件匹配"),
+                                        )
+                                    })
+                                    .when(enabled, |this| {
+                                        this.on_click(cx.listener(move |player, _, _, cx| {
+                                            player.download_subtitle(id, name.clone(), cx);
+                                        }))
+                                    })
+                            }),
+                    ),
                 )
             })
     }
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
+fn run_request<T>(
+    cancelled: oneshot::Receiver<()>,
+    request: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?
+        .block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancelled => Err("已取消在线字幕请求".into()),
+                result = request => result,
+            }
+        })
 }
 
-fn search_title(stem: &str) -> String {
+fn search_title(file_name: &str) -> String {
+    let stem = file_name
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map_or(file_name, |(stem, _)| stem);
     let title = stem
         .split(['.', ' ', '_'])
         .take_while(|word| {
@@ -180,5 +199,30 @@ fn search_title(stem: &str) -> String {
         stem.to_owned()
     } else {
         title
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_owner_cancels_an_in_flight_subtitle_request() {
+        let (active, cancelled) = oneshot::channel();
+        let result = run_request(cancelled, async {
+            drop(active);
+            tokio::task::yield_now().await;
+            Ok(())
+        });
+        assert_eq!(result, Err("已取消在线字幕请求".into()));
+    }
+
+    #[test]
+    fn search_title_uses_the_entire_decoded_remote_filename() {
+        let source = Source::from_link(
+            "https://example.com/videos/%E7%94%B5%E5%BD%B1%20a%2Fb%5Cc.1080p.mp4",
+        )
+        .unwrap();
+        assert_eq!(search_title(&source.label()), "电影 a/b\\c");
     }
 }

@@ -48,7 +48,7 @@ impl Media {
         };
         let audio_id =
             CString::new(audio.map_or_else(|| "no".into(), |id| id.to_string())).unwrap();
-        let media = Self::create(api)?;
+        let media = Self::create(api.clone())?;
         for (name, value) in [
             (c"config", c"no"),
             (c"sub", c"no"),
@@ -128,6 +128,14 @@ impl Media {
         if bytes == 0 {
             return Err("未生成媒体数据".into());
         }
+        if let ExportFormat::Video(video) = &format
+            && !video.gif
+        {
+            Self::verify_mp4_frame(api, &temp, cancelled)?;
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
         temp.persist_noclobber(output).map_err(|error| {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 format!("文件已存在 · {}", output.display())
@@ -136,6 +144,35 @@ impl Media {
             }
         })?;
         Ok(Some(bytes))
+    }
+
+    fn verify_mp4_frame(api: Arc<Mpv>, path: &Path, cancelled: &AtomicBool) -> Result<()> {
+        let media = Self::create(api)?;
+        for (name, value) in [
+            (c"config", c"no"),
+            (c"audio", c"no"),
+            (c"sub", c"no"),
+            (c"sub-auto", c"no"),
+            (c"vo", c"null"),
+            (c"vd-lavc-threads", c"1"),
+            (c"frames", c"1"),
+        ] {
+            media.set_option(name, value)?;
+        }
+        media.initialize()?;
+        media.load_file(&Self::file_location(path)?)?;
+        // libmpv can finish encoding a one-frame clip whose MP4 has no playable video.
+        while !cancelled.load(Ordering::Relaxed) {
+            let event = media.wait_event(0.1);
+            match event.id {
+                EVENT_END_FILE if matches!(media.end_reason(event), Ok(END_FILE_EOF)) => {
+                    return Ok(());
+                }
+                EVENT_END_FILE | EVENT_SHUTDOWN => return Err("导出的 MP4 没有可播放的画面".into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn configure_clip(&self, start: f64, length: f64) -> Result<()> {
