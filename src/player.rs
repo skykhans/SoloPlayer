@@ -19,7 +19,7 @@ use crate::{
     ed2k,
     icons::Icon,
     library::{AspectRatio, Library, PlayOrder, Queue, Source, is_photo, media_files},
-    media::{Chapter, Media, Metadata, Mpv, Playback, Track, VideoFrame},
+    media::{Chapter, Media, Metadata, Mpv, Picture, Playback, Track, VideoFrame},
     preview::{PreviewDecoder, PreviewTime},
     torrent,
 };
@@ -31,6 +31,7 @@ mod menus;
 mod mini;
 mod online_subtitles;
 mod settings;
+pub(crate) mod shortcuts;
 mod sidebar;
 mod slideshow;
 mod smart_subtitles;
@@ -53,6 +54,10 @@ actions!(
         Toggle,
         Back,
         Forward,
+        BackThirty,
+        ForwardThirty,
+        StepBack,
+        StepForward,
         VolumeUp,
         VolumeDown,
         Mute,
@@ -98,6 +103,9 @@ pub(crate) const MIN_WINDOW_HEIGHT: f32 = 360.0;
 enum Slider {
     Progress,
     Volume,
+    Brightness,
+    Contrast,
+    Saturation,
 }
 
 enum SubtitleStatus {
@@ -145,7 +153,10 @@ pub struct Player {
     media_generation: u64,
     playback_menu: Option<menus::PlaybackMenu>,
     speed_input: Option<gpui::Entity<links::LinkInput>>,
+    picture_audio_tab: bool,
     subtitles: Vec<Track>,
+    last_subtitle: Option<i64>,
+    show_online_subtitles: bool,
     subtitle_status: SubtitleStatus,
     online_subtitles: online_subtitles::Search,
     smart: smart_subtitles::SmartSubtitles,
@@ -162,6 +173,8 @@ pub struct Player {
     clipboard_checked_at: Instant,
     page: Page,
     home_page: HomePage,
+    home_rail_collapsed: bool,
+    home_menu_open: bool,
     home_search: gpui::Entity<links::LinkInput>,
     library: Library,
     saved_library: Library,
@@ -248,7 +261,10 @@ impl Player {
             media_generation: 0,
             playback_menu: None,
             speed_input: None,
+            picture_audio_tab: false,
             subtitles: Vec::new(),
+            last_subtitle: None,
+            show_online_subtitles: false,
             subtitle_status: SubtitleStatus::Idle,
             online_subtitles: online_subtitles::Search::default(),
             smart: smart_subtitles::SmartSubtitles::default(),
@@ -268,6 +284,8 @@ impl Player {
             clipboard_checked_at: Instant::now(),
             page: Page::Queue,
             home_page: HomePage::Overview,
+            home_rail_collapsed: false,
+            home_menu_open: false,
             home_search,
             saved_library,
             library,
@@ -415,7 +433,10 @@ impl Player {
                 .as_ref()
                 .is_some_and(|media| media.restart_count > 0)
             {
-                let seconds = if self.playback.seekable && !self.playback.ended {
+                let seconds = if self.library.remember_position
+                    && self.playback.seekable
+                    && !self.playback.ended
+                {
                     self.playback.position
                 } else {
                     0.0
@@ -530,6 +551,7 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.home_menu_open = false;
         self.save_library();
         let slide_paused = self.slide.is_some()
             && self.playback.paused
@@ -539,7 +561,7 @@ impl Player {
             Source::File(path) => Some(path.clone()),
             _ => None,
         };
-        let start = if resume {
+        let start = if resume && self.library.remember_position {
             self.library.resume_position(&source)
         } else {
             0.0
@@ -558,10 +580,17 @@ impl Player {
             self.close_mini(cx);
             self.error = match self.engine.as_ref() {
                 Err(error) => Some(error.clone()),
-                Ok(_) => match torrent::Worker::start(input, file.map(|file| file.id)) {
+                Ok(_) => match torrent::Worker::start(
+                    input,
+                    file.map(|file| file.id),
+                    self.library
+                        .cache_directory
+                        .clone()
+                        .unwrap_or_else(std::env::temp_dir),
+                ) {
                     Ok(worker) => {
                         self.torrent = Some(worker);
-                        self.resume_torrent = resume;
+                        self.resume_torrent = resume && self.library.remember_position;
                         None
                     }
                     Err(error) => Some(format!("无法启动 BT 下载 · {error}")),
@@ -622,6 +651,8 @@ impl Player {
         self.reset_timeline(window);
         self.close_playback_menu(window);
         self.subtitles.clear();
+        self.last_subtitle = None;
+        self.show_online_subtitles = false;
         self.audio_tracks.clear();
         self.chapters.clear();
         self.metadata = Metadata::default();
@@ -850,6 +881,12 @@ impl Player {
         if let Some(media) = &self.media {
             match media.select_subtitle(id) {
                 Ok(()) => {
+                    self.last_subtitle = id.or_else(|| {
+                        self.subtitles
+                            .iter()
+                            .find(|track| track.selected)
+                            .map(|track| track.id)
+                    }).or(self.last_subtitle);
                     if self.smart.busy() {
                         self.smart.cancel();
                     }
@@ -905,6 +942,14 @@ impl Player {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
         self.detect_clipboard_link(window, cx);
+        #[cfg(target_os = "windows")]
+        if self.library.pause_when_minimized
+            && self.playback.ready
+            && !self.playback.paused
+            && desktop::is_minimized(window)
+        {
+            self.toggle(window, cx);
+        }
         if self
             .fullscreen_controls_until
             .is_some_and(|until| Instant::now() >= until)
@@ -1130,7 +1175,7 @@ impl Player {
             && let Some(media) = &mut self.media
         {
             let position = position.clamp(0.0, self.playback.duration);
-            match media.commit_seek(position) {
+            match media.commit_seek(position, self.library.exact_seek) {
                 Ok(()) => {
                     self.seek_target = Some(position);
                     self.error = None;
@@ -1203,13 +1248,68 @@ impl Player {
                 .iter()
                 .map(|track| (Some(track.id), track.label.clone(), track.selected)),
         );
+        let selected = self.subtitles.iter().find(|track| track.selected);
         div()
-            .rounded_lg()
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .p_2()
             .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::Subtitles.element(TEXT))
+                            .child("字幕"),
+                    )
+                    .child(
+                        button(
+                            "subtitle-visibility",
+                            (!pending && !self.subtitles.is_empty()).into(),
+                        )
+                        .child(if selected.is_some() {
+                            "关闭"
+                        } else {
+                            "开启"
+                        })
+                        .when(
+                            !pending && !self.subtitles.is_empty(),
+                            |this| {
+                                this.on_click(cx.listener(|player, _, _, cx| {
+                                    let id = if player.subtitles.iter().any(|track| track.selected)
+                                    {
+                                        None
+                                    } else {
+                                        player.subtitles.iter()
+                                            .find(|track| Some(track.id) == player.last_subtitle)
+                                            .or_else(|| player.subtitles.first())
+                                            .map(|track| track.id)
+                                    };
+                                    player.select_subtitle(id, cx);
+                                }))
+                            },
+                        ),
+                    ),
+            )
+            .when(self.playback.video && !self.album_art, |this| {
+                this.child(div().flex().gap_1().children(
+                    [(false, "全部"), (true, "在线")].map(|(online, title)| {
+                        button(("subtitle-page", usize::from(online)), ButtonState::selected(self.show_online_subtitles == online))
+                            .child(title)
+                            .on_click(cx.listener(move |player, _, _, cx| {
+                                player.show_online_subtitles = online;
+                                cx.notify();
+                            }))
+                    }),
+                ))
+            })
+            .when(self.show_online_subtitles, |this| {
+                this.child(self.search_subtitle_button(!pending, cx))
+                    .child(self.online_subtitle_results(!pending, cx))
+            })
+            .when(!self.show_online_subtitles, |this| this.child(
                 div()
                     .flex()
                     .gap_1()
@@ -1234,12 +1334,8 @@ impl Player {
                             this.on_click(cx.listener(|player, _, _, cx| player.paste_subtitle(cx)))
                         }),
                     )
-                    .when(self.playback.video && !self.album_art, |this| {
-                        this.child(self.search_subtitle_button(!pending, cx))
-                    }),
             )
             .child(self.smart_buttons(cx))
-            .child(self.online_subtitle_results(!pending, cx))
             .child(
                 div()
                     .id("subtitle-tracks")
@@ -1280,7 +1376,7 @@ impl Player {
                                 }))
                             })
                     })),
-            )
+            ))
             .when_some(status, |this, (text, color)| {
                 this.child(
                     div()
@@ -1325,7 +1421,7 @@ impl Player {
             });
             Some(PreviewTime {
                 seconds: (seconds * 2.0).round() / 2.0,
-                rotation: media.rotation_offset(),
+                picture: media.picture(),
             })
         } else {
             None
@@ -1359,6 +1455,15 @@ impl Player {
                 }
             }
             Slider::Volume => self.change_volume(value * 100.0, cx),
+            slider => {
+                let value = (value * 200.0 - 100.0).round() as i32;
+                self.change_picture(cx, |picture| match slider {
+                    Slider::Brightness => picture.brightness = value,
+                    Slider::Contrast => picture.contrast = value,
+                    Slider::Saturation => picture.saturation = value,
+                    _ => unreachable!(),
+                });
+            }
         }
     }
 
@@ -1378,6 +1483,16 @@ impl Player {
             Slider::Progress if enabled => self.timeline_position() / duration,
             Slider::Progress => 0.0,
             Slider::Volume => self.displayed_volume() / 100.0,
+            slider => {
+                let picture = self.picture();
+                let value = match slider {
+                    Slider::Brightness => picture.brightness,
+                    Slider::Contrast => picture.contrast,
+                    Slider::Saturation => picture.saturation,
+                    _ => unreachable!(),
+                };
+                f64::from(value + 100) / 200.0
+            }
         };
         let interactive = enabled && (slider != Slider::Volume || !self.muted);
         let bounds = Rc::new(Cell::new(Bounds::default()));
@@ -1431,7 +1546,11 @@ impl Player {
                     move |bounds, _, _| measured.set(bounds),
                     move |bounds, _, window, _| {
                         let center = bounds.center();
-                        let length = if vertical { bounds.size.height } else { bounds.size.width };
+                        let length = if vertical {
+                            bounds.size.height
+                        } else {
+                            bounds.size.width
+                        };
                         let filled = length * value.clamp(0.0, 1.0) as f32;
                         let rail_bounds = |length| {
                             if vertical {
@@ -1593,7 +1712,7 @@ impl Player {
                 this.child(action_button(
                     "back",
                     Icon::Back,
-                    "后退 5 秒 · ←",
+                    &format!("后退 {} 秒 · ←", self.library.seek_backward),
                     Back,
                     self.playback.duration > 0.0,
                 ))
@@ -1609,7 +1728,7 @@ impl Player {
                 this.child(action_button(
                     "forward",
                     Icon::Forward,
-                    "前进 5 秒 · →",
+                    &format!("前进 {} 秒 · →", self.library.seek_forward),
                     Forward,
                     self.playback.duration > 0.0,
                 ))
@@ -1661,11 +1780,9 @@ impl Player {
             .gap_1()
             .when(photo, |this| this.children(self.rotation_buttons()))
             .when(!photo, |this| {
-                this.child(
-                    self.playback_menu_button(menus::PlaybackMenu::Speed, cx),
-                )
-                .child(self.playback_menu_button(menus::PlaybackMenu::Picture, cx))
-                .child(self.playback_menu_button(menus::PlaybackMenu::Subtitles, cx))
+                this.child(self.playback_menu_button(menus::PlaybackMenu::Speed, cx))
+                    .child(self.playback_menu_button(menus::PlaybackMenu::Picture, cx))
+                    .child(self.playback_menu_button(menus::PlaybackMenu::Subtitles, cx))
             })
             .child(self.playback_menu_button(menus::PlaybackMenu::Queue, cx))
             .when(!photo, |this| {
@@ -1723,9 +1840,10 @@ impl Render for Player {
         let window_controls_visible = pointer_inside && !fullscreen;
         let stage_hovered =
             pointer_inside && self.stage_bounds.get().contains(&window.mouse_position());
-        let toolbar_visible = self.has_source() && (self.drag.is_some()
-            || self.playback_menu.is_some()
-            || stage_hovered && (!fullscreen || self.fullscreen_controls_until.is_some()));
+        let toolbar_visible = self.has_source()
+            && (self.drag.is_some()
+                || self.playback_menu.is_some()
+                || stage_hovered && (!fullscreen || self.fullscreen_controls_until.is_some()));
         let sidebar_toggle_visible = pointer_inside && (!fullscreen || toolbar_visible);
         if !stage_hovered {
             self.fullscreen_controls_until = None;
@@ -1910,7 +2028,7 @@ impl Render for Player {
                         })),
                 )
             })
-            .when(toolbar_visible && !fullscreen, |this| {
+            .when((stage_hovered || toolbar_visible) && !fullscreen, |this| {
                 let drag_area = div()
                     .absolute()
                     .top_0()
@@ -1978,13 +2096,15 @@ impl Render for Player {
                                 })
                                 .when(toolbar_visible, |this| {
                                     this.child(
-                                div()
-                                    .relative()
-                                    .child(self.controls(fullscreen, cx).occlude())
-                                    .when_some(self.playback_menu, |this, menu| {
-                                        this.child(self.render_playback_menu(menu, window, cx))
-                                    }),
-                            )
+                                        div()
+                                            .relative()
+                                            .child(self.controls(fullscreen, cx).occlude())
+                                            .when_some(self.playback_menu, |this, menu| {
+                                                this.child(
+                                                    self.render_playback_menu(menu, window, cx),
+                                                )
+                                            }),
+                                    )
                                 }),
                         ),
                 )
@@ -2018,6 +2138,7 @@ impl Render for Player {
             });
         let player = div()
             .id("player")
+            .key_context("Player")
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -2102,14 +2223,36 @@ impl Render for Player {
                 if player.slide.is_some() {
                     player.next_item(-1, window, cx)
                 } else {
-                    player.seek(player.timeline_position() - 5.0, cx)
+                    player.seek(
+                        player.timeline_position() - f64::from(player.library.seek_backward),
+                        cx,
+                    )
                 }
             }))
             .on_action(cx.listener(|player, _: &Forward, window, cx| {
                 if player.slide.is_some() {
                     player.next_item(1, window, cx)
                 } else {
-                    player.seek(player.timeline_position() + 5.0, cx)
+                    player.seek(
+                        player.timeline_position() + f64::from(player.library.seek_forward),
+                        cx,
+                    )
+                }
+            }))
+            .on_action(cx.listener(|player, _: &BackThirty, _, cx| {
+                player.seek(player.timeline_position() - 30.0, cx);
+            }))
+            .on_action(cx.listener(|player, _: &ForwardThirty, _, cx| {
+                player.seek(player.timeline_position() + 30.0, cx);
+            }))
+            .on_action(cx.listener(|player, _: &StepBack, _, cx| {
+                if player.playback.video {
+                    player.control(cx, |media| media.step_frame(false));
+                }
+            }))
+            .on_action(cx.listener(|player, _: &StepForward, _, cx| {
+                if player.playback.video {
+                    player.control(cx, |media| media.step_frame(true));
                 }
             }))
             .on_action(cx.listener(|player, _: &VolumeUp, _, cx| {
@@ -2124,7 +2267,8 @@ impl Render for Player {
                 window.toggle_fullscreen();
             }))
             .on_action(cx.listener(|player, _: &LeaveFullscreen, window, cx| {
-                if player.close_playback_menu(window) {
+                if player.close_playback_menu(window) || std::mem::take(&mut player.home_menu_open)
+                {
                     cx.notify();
                 } else if window.is_fullscreen() {
                     player.fullscreen_controls_until = None;
@@ -2132,25 +2276,20 @@ impl Render for Player {
                 }
             }))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h_0()
-                            .child(stage)
-                            .on_children_prepainted({
-                                let stage_bounds = self.stage_bounds.clone();
-                                move |children, _, _| stage_bounds.set(children[0])
-                            })
-                            .when(self.sidebar_open, |this| {
-                                this.child(self.sidebar(!fullscreen, cx))
-                            }),
-                    ),
+                div().flex().flex_col().flex_1().min_h_0().child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(stage)
+                        .on_children_prepainted({
+                            let stage_bounds = self.stage_bounds.clone();
+                            move |children, _, _| stage_bounds.set(children[0])
+                        })
+                        .when(self.sidebar_open, |this| {
+                            this.child(self.sidebar(!fullscreen, cx))
+                        }),
+                ),
             )
             .when_some(self.export_progress(cx), |this, progress| {
                 this.child(progress)
@@ -2242,6 +2381,9 @@ impl Render for Player {
         };
         root.when(window_controls_visible, |this| {
             this.child(self.window_controls(window, cx))
+        })
+        .when(!self.has_source() && !fullscreen, |this| {
+            this.child(self.home_menu(cx))
         })
         .when_some(self.settings.as_ref(), |this, settings| {
             this.child(self.settings_panel(settings, cx))
@@ -2502,10 +2644,10 @@ fn video_image(
         .absolute()
         .inset_0()
         .size_full()
-        .object_fit(if actual_size {
-            ObjectFit::ScaleDown
-        } else {
-            ObjectFit::Contain
+        .object_fit(match (actual_size, aspect_ratio) {
+            (true, _) => ObjectFit::ScaleDown,
+            (_, AspectRatio::Fill) => ObjectFit::Cover,
+            _ => ObjectFit::Contain,
         })
         .into_any_element()
 }

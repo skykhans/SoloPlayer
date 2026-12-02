@@ -16,13 +16,14 @@ mod torrent;
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
+    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
     px, size,
 };
+use player::Player;
+#[cfg(target_os = "macos")]
 use player::{
-    ActualSize, Back, Forward, Fullscreen, LeaveFullscreen, Mute, Next, NextChapter, Open,
-    OpenLink, OpenSettings, PictureInPicture, Player, Previous, PreviousChapter, RotateLeft,
-    RotateRight, ShowSidebar, ShowSubtitles, Snapshot, Stop, Toggle, VolumeDown, VolumeUp,
+    ActualSize, Fullscreen, Next, Open, OpenLink, PictureInPicture, Previous, RotateLeft,
+    RotateRight, ShowSidebar, ShowSubtitles, Snapshot, Stop, Toggle,
 };
 
 #[cfg(target_os = "macos")]
@@ -58,57 +59,11 @@ fn main() {
         receiver
     };
     app.run(move |cx: &mut App| {
-        let open_key = if cfg!(target_os = "macos") {
-            "cmd-o"
-        } else {
-            "ctrl-o"
-        };
-        cx.bind_keys([
-            KeyBinding::new(open_key, Open, None),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "cmd-,"
-                } else {
-                    "ctrl-,"
-                },
-                OpenSettings,
-                None,
-            ),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "cmd-shift-o"
-                } else {
-                    "ctrl-shift-o"
-                },
-                OpenLink,
-                None,
-            ),
-            KeyBinding::new("space", Toggle, Some("!HomeSearch")),
-            KeyBinding::new("left", Back, Some("!HomeSearch")),
-            KeyBinding::new("right", Forward, Some("!HomeSearch")),
-            KeyBinding::new("up", VolumeUp, Some("!HomeSearch")),
-            KeyBinding::new("down", VolumeDown, Some("!HomeSearch")),
-            KeyBinding::new("m", Mute, Some("!HomeSearch")),
-            KeyBinding::new("f", Fullscreen, Some("!HomeSearch")),
-            KeyBinding::new("escape", LeaveFullscreen, Some("!HomeSearch")),
-            KeyBinding::new("r", RotateRight, Some("!HomeSearch")),
-            KeyBinding::new("shift-r", RotateLeft, Some("!HomeSearch")),
-            KeyBinding::new("s", ShowSubtitles, Some("!HomeSearch")),
-            KeyBinding::new("p", ShowSidebar, Some("!HomeSearch")),
-            KeyBinding::new("pageup", Previous, Some("!HomeSearch")),
-            KeyBinding::new("pagedown", Next, Some("!HomeSearch")),
-            KeyBinding::new("x", Stop, Some("!HomeSearch")),
-            KeyBinding::new("c", Snapshot, Some("!HomeSearch")),
-            KeyBinding::new("i", PictureInPicture, Some("!HomeSearch")),
-            KeyBinding::new("z", ActualSize, Some("!HomeSearch")),
-            KeyBinding::new("[", PreviousChapter, Some("!HomeSearch")),
-            KeyBinding::new("]", NextChapter, Some("!HomeSearch")),
-        ]);
+        player::shortcuts::bind(library.as_ref().unwrap_or(&library::Library::default()), cx);
         #[cfg(target_os = "macos")]
         {
             use gpui::{Menu, MenuItem};
             use player::{ExportVideo, ExtractAudio, OpenPhotos, ResetRotation, ToggleTopmost};
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![
                 Menu {

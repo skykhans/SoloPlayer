@@ -94,69 +94,107 @@ impl Player {
     }
 
     pub(super) fn snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use crate::library::{SnapshotFormat, SnapshotMode};
+
         let Some(frame) = self.frame.clone() else {
             return;
         };
-        let directory = self
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_owned)
-            .unwrap_or_else(std::env::temp_dir);
-        let target = cx.prompt_for_new_path(&directory, Some("Solo Player.png"));
+        let directory = self.library.snapshot_directory.clone().unwrap_or_else(|| {
+            self.path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_owned)
+                .unwrap_or_else(std::env::temp_dir)
+        });
+        let format = self.library.snapshot_format;
+        let mode = self.library.snapshot_mode;
+        let extension = format.extension();
+        let default_name = format!("Solo Player.{extension}");
+        let target = (mode == SnapshotMode::SaveAs)
+            .then(|| cx.prompt_for_new_path(&directory, Some(&default_name)));
         let generation = self.media_generation;
-        let video = self.media.is_some() && !self.album_art;
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(Ok(Some(mut path))) = target.await else {
-                return;
+            let save_as = if let Some(target) = target {
+                let Ok(Ok(Some(mut path))) = target.await else {
+                    return;
+                };
+                path.set_extension(extension);
+                Some(path)
+            } else {
+                None
             };
-            path.set_extension("png");
-            let name = path.display().to_string();
-            if video {
-                let _ = view.update_in(cx, |player, _, cx| {
-                    if player.media_generation == generation
-                        && let Some(media) = &player.media
-                    {
-                        player.report_snapshot(name, media.snapshot(&path), cx);
+            let result = view.update_in(cx, |player, _, cx| {
+                if player.media_generation != generation {
+                    return;
+                }
+                let capture = || -> Result<(String, Vec<u8>), String> {
+                    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+                    let file = temp.path().join(&default_name);
+                    if let Some(media) = player.media.as_ref().filter(|_| !player.album_art) {
+                        media.snapshot(&file)?;
+                    } else {
+                        let dimensions = frame.size(0);
+                        let mut rgba = frame.as_bytes(0).expect("player frame").to_vec();
+                        for pixel in rgba.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                        }
+                        let rgba = image::RgbaImage::from_raw(
+                            u32::from(dimensions.width),
+                            u32::from(dimensions.height),
+                            rgba,
+                        )
+                        .expect("packed player frame");
+                        let image = image::DynamicImage::ImageRgba8(rgba);
+                        match format {
+                            SnapshotFormat::Png => image.save(&file),
+                            SnapshotFormat::Jpeg => image.to_rgb8().save(&file),
+                        }
+                        .map_err(|error| error.to_string())?;
                     }
-                });
-                return;
-            }
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let dimensions = frame.size(0);
-                    let mut rgba = frame.as_bytes(0).expect("player frame").to_vec();
-                    for pixel in rgba.chunks_exact_mut(4) {
-                        pixel.swap(0, 2);
+                    let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
+                    let message = if let Some(path) = save_as {
+                        std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+                        format!("已保存截图 · {}", path.display())
+                    } else if mode == SnapshotMode::SaveAndCopy {
+                        use std::io::Write;
+                        let mut output = tempfile::Builder::new()
+                            .prefix("Solo Player-")
+                            .suffix(&format!(".{extension}"))
+                            .tempfile_in(&directory)
+                            .map_err(|error| error.to_string())?;
+                        output
+                            .write_all(&bytes)
+                            .map_err(|error| error.to_string())?;
+                        let (_, path) = output.keep().map_err(|error| error.to_string())?;
+                        format!("已保存并复制截图 · {}", path.display())
+                    } else {
+                        "已复制截图".to_owned()
+                    };
+                    Ok((message, bytes))
+                };
+                match capture() {
+                    Ok((message, bytes)) => {
+                        if mode != SnapshotMode::SaveAs {
+                            let format = match format {
+                                SnapshotFormat::Png => gpui::ImageFormat::Png,
+                                SnapshotFormat::Jpeg => gpui::ImageFormat::Jpeg,
+                            };
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_image(
+                                &gpui::Image::from_bytes(format, bytes),
+                            ));
+                        }
+                        player.report_snapshot(message, cx);
                     }
-                    image::save_buffer(
-                        path,
-                        &rgba,
-                        u32::from(dimensions.width),
-                        u32::from(dimensions.height),
-                        image::ColorType::Rgba8,
-                    )
-                })
-                .await;
-            let _ = view.update_in(cx, |player, _, cx| {
-                player.report_snapshot(name, result.map_err(|error| error.to_string()), cx);
+                    Err(error) => player.report_snapshot(format!("截图失败 · {error}"), cx),
+                }
             });
+            let _ = result;
         })
         .detach();
     }
 
-    fn report_snapshot(
-        &mut self,
-        name: String,
-        result: Result<(), String>,
-        cx: &mut Context<Self>,
-    ) {
-        let text = match result {
-            Ok(()) => format!("已保存截图 · {name}"),
-            Err(error) => format!("无法保存截图 · {error}"),
-        };
-        self.snapshot_notice = Some((text, Instant::now() + Duration::from_secs(3)));
+    fn report_snapshot(&mut self, message: String, cx: &mut Context<Self>) {
+        self.snapshot_notice = Some((message, Instant::now() + Duration::from_secs(3)));
         cx.notify();
     }
 }

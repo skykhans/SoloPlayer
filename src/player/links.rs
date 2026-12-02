@@ -306,6 +306,11 @@ impl LinkInput {
         self.replace(None, text, cx);
     }
 
+    pub(super) fn mark_invalid(&mut self, cx: &mut Context<Self>) {
+        self.invalid = true;
+        cx.notify();
+    }
+
     fn replace(
         &mut self,
         range: Option<Range<usize>>,

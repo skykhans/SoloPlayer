@@ -259,7 +259,7 @@ impl Player {
                                     let card = if page == Page::Queue {
                                         player.queue_card(index, source, image, cx)
                                     } else {
-                                        player.history_card(index, source, image, true, cx)
+                                        player.history_card(index, source, image, cx)
                                     };
                                     div().w_full().pb_2().child(card)
                                 })
@@ -279,8 +279,9 @@ impl Player {
         } else {
             HomePage::Files
         };
+        let collapsed = self.home_rail_collapsed;
         let rail = div()
-            .w(px(148.0))
+            .w(px(if collapsed { 56.0 } else { 148.0 }))
             .flex_none()
             .flex()
             .flex_col()
@@ -288,29 +289,43 @@ impl Player {
             .p_3()
             .pt(px(TOOLBAR_HEIGHT))
             .bg(rgb(0x171719))
-            .children(
-                [
-                    (HomePage::Overview, Icon::Home, "首页"),
-                    (HomePage::Recent, Icon::History, "最近"),
-                    (HomePage::Files, Icon::Folder, "文件"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, (target, icon, label))| {
-                    let state = ButtonState::selected(page == target);
-                    let color = state.color();
-                    button(("home-page", index), state)
-                        .justify_start()
-                        .gap_2()
-                        .child(icon.element(color).size(px(17.0)))
-                        .child(label)
-                        .on_click(cx.listener(move |player, _, window, cx| {
-                            player.home_page = target;
-                            player.home_search.update(cx, |input, cx| input.clear(cx));
-                            player.focus.focus(window);
-                            cx.notify();
-                        }))
-                }),
+            .child(
+                div().flex().flex_1().flex_col().gap_1().children(
+                    [
+                        (HomePage::Overview, Icon::Home, "首页"),
+                        (HomePage::Recent, Icon::History, "最近"),
+                        (HomePage::Files, Icon::Folder, "文件"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (target, icon, label))| {
+                        let state = ButtonState::selected(page == target);
+                        icon_label_button(("home-page", index), icon, label, state, collapsed)
+                            .on_click(cx.listener(move |player, _, window, cx| {
+                                player.home_page = target;
+                                player.home_search.update(cx, |input, cx| input.clear(cx));
+                                player.focus.focus(window);
+                                cx.notify();
+                            }))
+                    }),
+                ),
+            )
+            .child(
+                icon_label_button(
+                    "toggle-home-navigation",
+                    if collapsed { Icon::Right } else { Icon::Left },
+                    if collapsed {
+                        "展开导航"
+                    } else {
+                        "收起导航"
+                    },
+                    ButtonState::Transparent,
+                    collapsed,
+                )
+                .on_click(cx.listener(|player, _, _, cx| {
+                    player.home_rail_collapsed = !player.home_rail_collapsed;
+                    cx.notify();
+                })),
             );
         let content = match page {
             HomePage::Overview => div()
@@ -318,10 +333,10 @@ impl Player {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(div().flex().flex_wrap().gap_2().children([
-                    home_button("home-open", Icon::Folder, "打开文件", Open),
-                    home_button("home-photos", Icon::Album, "打开图片", OpenPhotos),
-                    home_button("home-link", Icon::Link, "打开链接", OpenLink),
+                .child(div().flex().flex_wrap().gap_3().py_4().children([
+                    home_tile("home-open", Icon::Folder, "打开文件", Open),
+                    home_tile("home-link", Icon::Link, "打开链接", OpenLink),
+                    home_tile("home-photos", Icon::Album, "打开图片", OpenPhotos),
                 ]))
                 .child(self.home_recent(false, window, cx))
                 .into_any_element(),
@@ -371,6 +386,77 @@ impl Player {
         )
     }
 
+    pub(super) fn home_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .absolute()
+            .top_2()
+            .right(px(WINDOW_CONTROLS_WIDTH))
+            .child(
+                icon_button(
+                    "home-menu",
+                    Icon::List,
+                    "应用菜单",
+                    ButtonState::Transparent,
+                )
+                .occlude()
+                .on_click(cx.listener(|player, _, _, cx| {
+                    player.home_menu_open = !player.home_menu_open;
+                    cx.notify();
+                })),
+            )
+            .when(self.home_menu_open, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_full()
+                        .right_0()
+                        .w(px(136.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .p_1()
+                        .bg(rgb(SURFACE))
+                        .occlude()
+                        .child(
+                            button("home-menu-shortcuts", ButtonState::Default)
+                                .justify_start()
+                                .child("键盘快捷键")
+                                .on_click(cx.listener(|player, _, window, cx| {
+                                    player.open_shortcut_settings(window, cx);
+                                })),
+                        )
+                        .child(
+                            button("home-menu-releases", ButtonState::Default)
+                                .justify_start()
+                                .child("查看版本发布")
+                                .on_click(cx.listener(|player, _, _, cx| {
+                                    player.home_menu_open = false;
+                                    cx.open_url("https://github.com/skykhans/SoloPlayer/releases");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("home-menu-feedback", ButtonState::Default)
+                                .justify_start()
+                                .child("意见反馈")
+                                .on_click(cx.listener(|player, _, _, cx| {
+                                    player.home_menu_open = false;
+                                    cx.open_url("https://github.com/skykhans/SoloPlayer/issues");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("home-menu-settings", ButtonState::Default)
+                                .justify_start()
+                                .child("设置")
+                                .on_click(cx.listener(|player, _, window, cx| {
+                                    player.open_settings(window, cx);
+                                })),
+                        ),
+                )
+            })
+    }
+
     fn home_recent(&mut self, full: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let count = self.library.history.len();
         let hidden = self.library.hide_recent;
@@ -388,7 +474,19 @@ impl Player {
                     .items_center()
                     .justify_between()
                     .gap_x_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("最近播放"))
+                    .child(
+                        button("show-all-recent", ButtonState::Transparent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("最近播放 {count}"))
+                            .when(!full, |this| {
+                                this.child(Icon::Right.element(MUTED)).on_click(cx.listener(
+                                    |player, _, _, cx| {
+                                        player.home_page = HomePage::Recent;
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    )
                     .child(
                         button("home-hide-recent", ButtonState::Default)
                             .child(if hidden {
@@ -419,7 +517,7 @@ impl Player {
                                         player.load_thumbnail(&source, window, cx);
                                         let image = player.thumbnails.image(&source);
                                         div().pb_2().max_w(px(460.0)).child(
-                                            player.history_card(index, source, image, true, cx),
+                                            player.history_card(index, source, image, cx),
                                         )
                                     })
                                     .collect()
@@ -441,7 +539,7 @@ impl Player {
                                 div()
                                     .w(px(150.0))
                                     .max_w_full()
-                                    .child(self.history_card(index, source, image, false, cx))
+                                    .child(self.history_card(index, source, image, cx))
                             })),
                     )
                 }
@@ -641,27 +739,29 @@ impl Player {
         index: usize,
         source: Source,
         image: Option<Arc<RenderImage>>,
-        manage: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let entry = &self.library.history[index];
-        let label = format!("{} · 单击继续播放 · Shift + 单击从头播放", source.label());
+        let label = source.label();
+        let resume = source.clone();
+        let restart = source.clone();
         let remove = source.clone();
-        let play = source.clone();
         thumbnail_card(
             ("history-row", index),
             self.source
                 .as_ref()
                 .is_some_and(|current| current.same_history_entry(&source)),
         )
+        .group("history-card")
         .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone().into())).into())
         .on_click(
             cx.listener(move |player, event: &gpui::ClickEvent, window, cx| {
-                player.play_history(&play, !event.modifiers().shift, window, cx);
+                player.play_history(&resume, !event.modifiers().shift, window, cx);
             }),
         )
         .child(thumbnail(image, &source))
         .when(!source.is_photo() && entry.duration > 0.0, |this| {
+            let fraction = (entry.seconds / entry.duration).clamp(0.0, 1.0);
             this.child(
                 div()
                     .absolute()
@@ -678,26 +778,62 @@ impl Player {
                         clock(entry.duration)
                     )),
             )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w(gpui::relative(fraction as f32))
+                    .h(px(3.0))
+                    .bg(rgb(ACCENT)),
+            )
         })
-        .when(manage, |this| {
-            this.child(card_remove(
-                ("history-remove", index),
-                "删除此记录",
-                cx,
-                move |player, _, cx| {
-                    if player
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| source.same_history_entry(&remove))
-                    {
-                        player.track_history = false;
-                    }
-                    player.library.remove_history(&remove);
-                    player.save_library();
-                    cx.notify();
-                },
-            ))
-        })
+        .child(
+            div()
+                .absolute()
+                .top_1()
+                .right_1()
+                .flex()
+                .rounded_md()
+                .bg(rgb(STAGE))
+                .invisible()
+                .group_hover("history-card", |style| style.visible())
+                .child(panel_button(
+                    ("history-resume", index),
+                    Icon::Play,
+                    "继续播放",
+                    true,
+                    cx,
+                    move |player, window, cx| player.play_history(&source, true, window, cx),
+                ))
+                .child(panel_button(
+                    ("history-restart", index),
+                    Icon::Replay,
+                    "从头播放",
+                    true,
+                    cx,
+                    move |player, window, cx| player.play_history(&restart, false, window, cx),
+                ))
+                .child(panel_button(
+                    ("history-remove", index),
+                    Icon::Trash,
+                    "删除此记录",
+                    true,
+                    cx,
+                    move |player, _, cx| {
+                        if player
+                            .source
+                            .as_ref()
+                            .is_some_and(|source| source.same_history_entry(&remove))
+                        {
+                            player.track_history = false;
+                        }
+                        player.library.remove_history(&remove);
+                        player.save_library();
+                        cx.notify();
+                    },
+                )),
+        )
     }
 
     fn play_history(
@@ -718,22 +854,73 @@ impl Player {
         self.play_item(index, resume, window, cx);
     }
 
+    pub(super) fn quick_queue(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("选集"))
+                    .child(self.queue_actions(cx)),
+            )
+            .child(
+                uniform_list(
+                    "quick-queue-rows",
+                    self.queue.items.len(),
+                    cx.processor(|player, range: std::ops::Range<usize>, window, cx| {
+                        range
+                            .map(|index| {
+                                let source = player.queue.items[index].clone();
+                                player.load_thumbnail(&source, window, cx);
+                                let image = player.thumbnails.image(&source);
+                                let current = player.queue.current == Some(index);
+                                button(("quick-queue-item", index), ButtonState::selected(current))
+                                    .h(px(66.0))
+                                    .w_full()
+                                    .justify_start()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(96.0))
+                                            .flex_none()
+                                            .child(thumbnail(image, &source).h(px(54.0))),
+                                    )
+                                    .child(div().min_w_0().truncate().child(source.label()))
+                                    .on_click(cx.listener(move |player, _, window, cx| {
+                                        player.play_item(index, true, window, cx);
+                                    }))
+                            })
+                            .collect()
+                    }),
+                )
+                .h(px(264.0)),
+            )
+    }
+
+    pub(super) fn audio_track_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .when(self.audio_tracks.is_empty(), |this| {
+                this.child(empty("当前媒体没有音轨"))
+            })
+            .children(self.audio_tracks.iter().map(|track| {
+                let id = track.id;
+                row(("audio-track", id as u64), track.selected)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |player, _, _, cx| player.select_audio(id, cx)))
+                    .child(row_label(
+                        track.label.clone(),
+                        track.selected.then(|| "正在使用".into()),
+                    ))
+            }))
+    }
+
     fn media_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
         match self.page {
-            Page::Audio => div()
-                .when(self.audio_tracks.is_empty(), |this| {
-                    this.child(empty("当前媒体没有音轨"))
-                })
-                .children(self.audio_tracks.iter().map(|track| {
-                    let id = track.id;
-                    row(("audio-track", id as u64), track.selected)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |player, _, _, cx| player.select_audio(id, cx)))
-                        .child(row_label(
-                            track.label.clone(),
-                            track.selected.then(|| "正在使用".into()),
-                        ))
-                })),
+            Page::Audio => self.audio_track_rows(cx),
             Page::Chapters => div()
                 .when(self.chapters.is_empty(), |this| {
                     this.child(empty("当前媒体没有章节"))
@@ -819,6 +1006,25 @@ fn local_match(source: &Source, search: &str) -> bool {
         if search.is_empty() || path.to_string_lossy().to_lowercase().contains(search))
 }
 
+fn icon_label_button(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    label: &'static str,
+    state: ButtonState,
+    collapsed: bool,
+) -> gpui::Stateful<gpui::Div> {
+    if collapsed {
+        icon_button(id, icon, label, state).w_full()
+    } else {
+        let color = state.color();
+        button(id, state)
+            .justify_start()
+            .gap_2()
+            .child(icon.element(color))
+            .child(label)
+    }
+}
+
 fn home_button(
     id: &'static str,
     icon: Icon,
@@ -832,6 +1038,24 @@ fn home_button(
         .border_1()
         .border_color(rgb(BORDER))
         .child(icon.element(TEXT))
+        .child(label)
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
+fn home_tile(
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    action: impl Action,
+) -> gpui::Stateful<gpui::Div> {
+    button(id, ButtonState::Default)
+        .flex_col()
+        .size(px(104.0))
+        .gap_3()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(SURFACE))
+        .child(icon.element(TEXT).size(px(28.0)))
         .child(label)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }

@@ -8,7 +8,7 @@ use std::{
 
 use tokio::sync::Notify;
 
-use crate::media::{Media, Mpv, VideoFrame};
+use crate::media::{Media, Mpv, Picture, VideoFrame};
 
 const PREVIEW_SIZE: (f64, f64) = (320.0, 180.0);
 const CACHE_SIZE: usize = 48;
@@ -16,7 +16,7 @@ const CACHE_SIZE: usize = 48;
 #[derive(Clone, Copy, PartialEq)]
 pub struct PreviewTime {
     pub seconds: f64,
-    pub rotation: i64,
+    pub picture: Picture,
 }
 
 #[derive(Default)]
@@ -90,10 +90,7 @@ fn decode_previews(
         let Some(time) = target else {
             continue;
         };
-        let rotation = time.rotation - media.rotation_offset();
-        if rotation != 0 {
-            media.rotate(Some(rotation))?;
-        }
+        media.set_picture(time.picture)?;
         if seek_frame(&mut media, time.seconds, active)?
             && let Some(frame) = media.render_frame(width, height, true)?
             && let Some(state) = shared.upgrade()
@@ -129,7 +126,7 @@ pub fn file_thumbnail(engine: Arc<Mpv>, path: &Path) -> Result<Option<VideoFrame
 
 fn seek_frame(media: &mut Media, seconds: f64, active: impl Fn() -> bool) -> Result<bool, String> {
     let duration = media.playback().duration;
-    media.commit_seek(seconds.min((duration - 0.001).max(0.0)))?;
+    media.commit_seek(seconds.min((duration - 0.001).max(0.0)), true)?;
     let mut result = None;
     wait_for_frame(media, active, |media| {
         result = media.take_seek_result();

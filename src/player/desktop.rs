@@ -19,7 +19,7 @@ mod windows_desktop {
                 },
                 WindowsAndMessaging::{
                     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, ICON_SMALL,
-                    MF_STRING, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_SHOW,
+                    IsIconic, MF_STRING, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_SHOW,
                     SendMessageW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
                     TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_NCDESTROY,
                     WM_NULL, WM_RBUTTONUP,
@@ -51,6 +51,10 @@ mod windows_desktop {
                 size_of::<u32>() as u32,
             );
         }
+    }
+
+    pub(in crate::player) fn is_minimized(window: &Window) -> bool {
+        unsafe { IsIconic(hwnd(window)).as_bool() }
     }
 
     pub(in crate::player) fn starts_on_login() -> Result<bool, String> {
@@ -111,7 +115,7 @@ mod windows_desktop {
         .map_err(|error| error.to_string())
     }
 
-    pub(in crate::player) fn register_file_associations() -> Result<(), String> {
+    pub(in crate::player) fn register_file_associations(selected: &[String]) -> Result<(), String> {
         let capabilities = w!("Software\\Solo Player\\Capabilities");
         let associations = w!("Software\\Solo Player\\Capabilities\\FileAssociations");
         let prog_id = w!("SoloPlayer.Media");
@@ -138,13 +142,24 @@ mod windows_desktop {
             w!("ApplicationDescription"),
             w!("播放本地音频和视频"),
         )?;
-        for extension in crate::library::AUDIO_VIDEO_EXTENSIONS {
+        for extension in crate::library::VIDEO_EXTENSIONS
+            .iter()
+            .chain(crate::library::AUDIO_EXTENSIONS)
+        {
             let key: Vec<u16> = [u16::from(b'.')]
                 .into_iter()
                 .chain(extension.encode_utf16())
                 .chain([0])
                 .collect();
-            write(associations, PCWSTR(key.as_ptr()), prog_id)?;
+            let name = PCWSTR(key.as_ptr());
+            if selected.iter().any(|value| value == extension) {
+                write(associations, name, prog_id)?;
+            } else {
+                let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, associations, name) };
+                if result != ERROR_FILE_NOT_FOUND {
+                    result.ok().map_err(|error| error.to_string())?;
+                }
+            }
         }
         write(w!("Software\\RegisteredApplications"), NAME, capabilities)
     }

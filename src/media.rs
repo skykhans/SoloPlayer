@@ -22,6 +22,7 @@ type Handle = *mut c_void;
 type RenderContext = *mut c_void;
 type Result<T> = std::result::Result<T, String>;
 
+const FORMAT_STRING: c_int = 1;
 const FORMAT_FLAG: c_int = 3;
 const FORMAT_INT64: c_int = 4;
 const FORMAT_DOUBLE: c_int = 5;
@@ -183,6 +184,17 @@ pub struct Metadata {
     pub resolution: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Picture {
+    pub rotation: i64,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub enhanced: bool,
+}
+
 pub struct Media {
     api: Arc<Mpv>,
     handle: NonNull<c_void>,
@@ -192,10 +204,11 @@ pub struct Media {
     seeking: bool,
     pub restart_count: u64,
     source_rotation: Option<i64>,
-    rotation_offset: i64,
+    picture: Picture,
     subtitle_result: Option<Result<()>>,
     seek_request: u64,
     seek_restart: u64,
+    exact_seek: bool,
     seek_result: Option<Result<()>>,
     surface: Vec<u8>,
 }
@@ -341,10 +354,11 @@ impl Media {
             seeking: false,
             restart_count: 0,
             source_rotation: None,
-            rotation_offset: 0,
+            picture: Picture::default(),
             subtitle_result: None,
             seek_request: ADD_SUBTITLE,
             seek_restart: 0,
+            exact_seek: true,
             seek_result: None,
             surface: Vec::new(),
         })
@@ -456,7 +470,12 @@ impl Media {
         ])
     }
 
-    pub fn commit_seek(&mut self, position: f64) -> Result<()> {
+    pub fn commit_seek(&mut self, position: f64, exact: bool) -> Result<()> {
+        if self.exact_seek != exact {
+            let mode = if exact { c"yes" } else { c"no" };
+            self.set_property(c"options/hr-seek", FORMAT_STRING, mode.as_ptr())?;
+            self.exact_seek = exact;
+        }
         self.seek_request += 1;
         self.seek_restart = self.restart_count;
         self.seek_result = None;
@@ -470,6 +489,15 @@ impl Media {
                 ptr::from_ref(&position).cast(),
             )
         })
+    }
+
+    pub fn step_frame(&self, forward: bool) -> Result<()> {
+        let command = if forward {
+            c"frame-step"
+        } else {
+            c"frame-back-step"
+        };
+        self.command([command.as_ptr(), ptr::null()])
     }
 
     pub fn take_seek_result(&mut self) -> Option<Result<()>> {
@@ -494,19 +522,29 @@ impl Media {
     }
 
     pub fn rotate(&mut self, offset: Option<i64>) -> Result<()> {
-        let offset = offset.map_or(0, |delta| (self.rotation_offset + delta).rem_euclid(360));
+        let rotation = offset.map_or(0, |delta| (self.picture.rotation + delta).rem_euclid(360));
+        self.set_picture(Picture {
+            rotation,
+            ..self.picture
+        })
+    }
+
+    pub fn set_picture(&mut self, picture: Picture) -> Result<()> {
+        if self.picture == picture {
+            return Ok(());
+        }
         let source = self.source_rotation.ok_or("视频仍在加载")?;
-        self.apply_rotation((source + offset).rem_euclid(360))?;
-        self.rotation_offset = offset;
+        self.apply_picture(source, picture)?;
+        self.picture = picture;
         Ok(())
     }
 
-    pub fn rotation_offset(&self) -> i64 {
-        self.rotation_offset
+    pub fn picture(&self) -> Picture {
+        self.picture
     }
 
     pub fn video_rotation(&self) -> Option<i64> {
-        Some((self.source_rotation? + self.rotation_offset).rem_euclid(360))
+        Some((self.source_rotation? + self.picture.rotation).rem_euclid(360))
     }
 
     fn rotation_filters(angle: i64) -> String {
@@ -524,14 +562,38 @@ impl Media {
         }
     }
 
-    fn apply_rotation(&self, angle: i64) -> Result<()> {
-        let filters = Self::rotation_filters(angle);
+    fn apply_picture(&self, source_rotation: i64, picture: Picture) -> Result<()> {
+        let rotation = Self::rotation_filters((source_rotation + picture.rotation).rem_euclid(360));
+        let mut filters = Vec::new();
+        if !rotation.is_empty() {
+            filters.push(rotation);
+        }
+        if picture.flip_horizontal {
+            filters.push("hflip".into());
+        }
+        if picture.flip_vertical {
+            filters.push("vflip".into());
+        }
+        if picture.brightness != 0
+            || picture.contrast != 0
+            || picture.saturation != 0
+            || picture.enhanced
+        {
+            let brightness = f64::from(picture.brightness) / 100.0;
+            let contrast = (1.0 + f64::from(picture.contrast) / 100.0)
+                * if picture.enhanced { 1.12 } else { 1.0 };
+            let saturation = (1.0 + f64::from(picture.saturation) / 100.0)
+                * if picture.enhanced { 1.15 } else { 1.0 };
+            filters.push(format!(
+                "eq=brightness={brightness}:contrast={contrast}:saturation={saturation}"
+            ));
+        }
         let filter = if filters.is_empty() {
-            filters
+            String::new()
         } else {
-            format!("lavfi=[{filters}]")
+            format!("lavfi=[{}]", filters.join(","))
         };
-        let filter = CString::new(filter).expect("rotation filter");
+        let filter = CString::new(filter).expect("video filters");
         self.command([
             c"vf".as_ptr(),
             c"set".as_ptr(),
@@ -728,7 +790,7 @@ impl Media {
         {
             let angle = angle.rem_euclid(360);
             if angle != 0 {
-                self.apply_rotation(angle)?;
+                self.apply_picture(angle, self.picture)?;
             }
             self.source_rotation = Some(angle);
         }

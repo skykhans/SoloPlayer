@@ -53,7 +53,11 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(input: Input, file_id: Option<usize>) -> std::io::Result<Self> {
+    pub fn start(
+        input: Input,
+        file_id: Option<usize>,
+        cache_directory: PathBuf,
+    ) -> std::io::Result<Self> {
         let (send, events) = mpsc::channel();
         let (cancel, stopped) = oneshot::channel();
         let cached_bytes = Arc::new(AtomicU64::new(0));
@@ -64,7 +68,7 @@ impl Worker {
                 let run = || -> Result<(), String> {
                     let cache = tempfile::Builder::new()
                         .prefix("solo-player-bt-")
-                        .tempdir()
+                        .tempdir_in(&cache_directory)
                         .map_err(|error| format!("无法创建 BT 缓存 · {error}"))?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()

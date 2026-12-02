@@ -1,6 +1,8 @@
-use gpui::{KeyDownEvent, rgba};
+use gpui::{KeyDownEvent, Keystroke, rgba};
 
 use super::*;
+use super::shortcuts::{self, GROUPS, SHORTCUTS};
+use crate::library::{SnapshotFormat, SnapshotMode};
 use crate::speech::{LANGUAGES, Output, Translation};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -12,6 +14,7 @@ enum Page {
     #[cfg(target_os = "windows")]
     Associations,
     Shortcuts,
+    Other,
 }
 
 impl Page {
@@ -24,6 +27,7 @@ impl Page {
             #[cfg(target_os = "windows")]
             Self::Associations => "关联",
             Self::Shortcuts => "快捷键",
+            Self::Other => "其他",
         }
     }
 }
@@ -34,6 +38,9 @@ pub(super) struct Settings {
     start_on_login: Option<bool>,
     error: Option<String>,
     cache_bytes: u64,
+    shortcut_group: usize,
+    editing_shortcut: Option<&'static str>,
+    shortcut_error: Option<String>,
 }
 
 impl Player {
@@ -41,12 +48,14 @@ impl Player {
         self.show_settings(Page::General, window, cx);
     }
 
-    pub(super) fn open_playback_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_settings(Page::Playback, window, cx);
+    pub(super) fn open_shortcut_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(Page::Shortcuts, window, cx);
     }
 
     fn show_settings(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_none() {
+            self.close_playback_menu(window);
+            self.home_menu_open = false;
             let focus = cx.focus_handle();
             focus.focus(window);
             let status = desktop::starts_on_login();
@@ -58,6 +67,9 @@ impl Player {
                     .err()
                     .map(|error| format!("无法读取开机自启状态 · {error}")),
                 cache_bytes: 0,
+                shortcut_group: 0,
+                editing_shortcut: None,
+                shortcut_error: None,
             });
             cx.notify();
         }
@@ -67,6 +79,127 @@ impl Player {
         self.settings = None;
         self.focus.focus(window);
         cx.notify();
+    }
+
+    fn capture_shortcut(&mut self, id: &str, stroke: &Keystroke, cx: &mut Context<Self>) {
+        let settings = self.settings.as_mut().unwrap();
+        if stroke.key == "escape" {
+            settings.editing_shortcut = None;
+            settings.shortcut_error = None;
+            cx.notify();
+            return;
+        }
+        if stroke.key.is_empty()
+            || stroke.key.chars().any(char::is_whitespace)
+            || matches!(
+                stroke.key.as_str(),
+                "control" | "shift" | "alt" | "platform" | "function" | "cmd" | "win"
+            )
+        {
+            return;
+        }
+        let key = stroke.unparse();
+        if cfg!(target_os = "macos") && key == "cmd-q" {
+            settings.shortcut_error = Some("Command + Q 用于退出应用".into());
+        } else if let Some(conflict) = SHORTCUTS
+            .iter()
+            .find(|shortcut| shortcut.id != id && shortcut.matches(stroke, &self.library))
+        {
+            settings.shortcut_error =
+                Some(format!("{}已用于{}", shortcuts::label(&key), conflict.label));
+        } else {
+            let shortcut = SHORTCUTS.iter().find(|shortcut| shortcut.id == id).unwrap();
+            if key == shortcut.default {
+                self.library.shortcuts.remove(id);
+            } else {
+                self.library.shortcuts.insert(id.into(), key);
+            }
+            settings.editing_shortcut = None;
+            settings.shortcut_error = None;
+            shortcuts::bind(&self.library, cx);
+            self.save_library();
+        }
+        cx.notify();
+    }
+
+    fn shortcut_settings(&self, settings: &Settings, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(GROUPS.into_iter().enumerate().map(|(index, title)| {
+                        button(
+                            ("shortcut-group", index),
+                            ButtonState::selected(index == settings.shortcut_group),
+                        )
+                        .child(title)
+                        .on_click(cx.listener(move |player, _, _, cx| {
+                            let settings = player.settings.as_mut().unwrap();
+                            settings.shortcut_group = index;
+                            settings.editing_shortcut = None;
+                            settings.shortcut_error = None;
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .when_some(settings.shortcut_error.as_ref(), |this, error| {
+                this.child(div().text_sm().text_color(rgb(0xffbc9a)).child(error.clone()))
+            })
+            .children(
+                SHORTCUTS
+                    .iter()
+                    .filter(|shortcut| shortcut.group == settings.shortcut_group)
+                    .map(|shortcut| {
+                        let id = shortcut.id;
+                        let editing = settings.editing_shortcut == Some(id);
+                        let key = shortcuts::label(shortcut.key(&self.library));
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_sm()
+                            .child(shortcut.label)
+                            .child(if shortcut.default == "escape" {
+                                div().px_3().text_color(rgb(MUTED)).child(key).into_any_element()
+                            } else {
+                                button(id, ButtonState::selected(editing))
+                                    .min_w(px(96.0))
+                                    .child(if editing { "按新快捷键 · Esc 取消".into() } else { key })
+                                    .on_click(cx.listener(move |player, _, window, cx| {
+                                        let settings = player.settings.as_mut().unwrap();
+                                        settings.editing_shortcut = Some(id);
+                                        settings.shortcut_error = None;
+                                        settings.focus.focus(window);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            })
+                    }),
+            )
+            .child(
+                button("reset-shortcuts", (!self.library.shortcuts.is_empty()).into())
+                    .child("恢复默认快捷键")
+                    .when(!self.library.shortcuts.is_empty(), |this| {
+                        this.on_click(cx.listener(|player, _, _, cx| {
+                            player.library.shortcuts.clear();
+                            let settings = player.settings.as_mut().unwrap();
+                            settings.editing_shortcut = None;
+                            settings.shortcut_error = None;
+                            shortcuts::bind(&player.library, cx);
+                            player.save_library();
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .when_some(self.library_error.as_ref(), |this, error| {
+                this.child(div().text_sm().text_color(rgb(0xffbc9a)).child(error.clone()))
+            })
     }
 
     pub(super) fn settings_panel(
@@ -82,7 +215,8 @@ impl Player {
             Page::Cache => self.cache_settings(cx),
             #[cfg(target_os = "windows")]
             Page::Associations => self.association_settings(settings, cx),
-            Page::Shortcuts => shortcuts(),
+            Page::Shortcuts => self.shortcut_settings(settings, cx),
+            Page::Other => self.snapshot_settings(cx),
         };
         div()
             .id("settings-overlay")
@@ -94,9 +228,16 @@ impl Player {
             .justify_center()
             .p_4()
             .bg(rgba(0x000000ad))
+            .key_context("Settings")
             .track_focus(&settings.focus)
             .on_key_down(cx.listener(|player, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                if let Some(id) = player.settings.as_ref().and_then(|settings| settings.editing_shortcut) {
+                    if !event.is_held {
+                        player.capture_shortcut(id, &event.keystroke, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" {
                     player.close_settings(window, cx);
                     cx.stop_propagation();
                 }
@@ -138,6 +279,7 @@ impl Player {
                                     #[cfg(target_os = "windows")]
                                     Page::Associations,
                                     Page::Shortcuts,
+                                    Page::Other,
                                 ]
                                 .into_iter()
                                 .enumerate()
@@ -151,7 +293,10 @@ impl Player {
                                     .child(item.label())
                                     .on_click(cx.listener(
                                         move |player, _, _, cx| {
-                                            player.settings.as_mut().unwrap().page = item;
+                                            let settings = player.settings.as_mut().unwrap();
+                                            settings.page = item;
+                                            settings.editing_shortcut = None;
+                                            settings.shortcut_error = None;
                                             cx.notify();
                                         },
                                     ))
@@ -223,6 +368,31 @@ impl Player {
             .flex_col()
             .gap_5()
             .child(
+                section("BT 缓存目录").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().truncate().child(
+                                self.library
+                                    .cache_directory
+                                    .clone()
+                                    .unwrap_or_else(std::env::temp_dir)
+                                    .display()
+                                    .to_string(),
+                            ),
+                        )
+                        .child(
+                            button("choose-cache-directory", ButtonState::Default)
+                                .child("更换")
+                                .on_click(cx.listener(|player, _, window, cx| {
+                                    player.choose_settings_directory(true, window, cx);
+                                })),
+                        ),
+                ),
+            )
+            .child(
                 section("缩略图").child(
                     div()
                         .flex()
@@ -253,16 +423,7 @@ impl Player {
                                 .child("停止 BT 播放并清除")
                                 .when(clearable, |this| {
                                     this.on_click(cx.listener(|player, _, window, cx| {
-                                        if player.torrent.is_some() {
-                                            player.save_library();
-                                            player.reset_media(window, cx);
-                                            player.close_mini(cx);
-                                            player.error = None;
-                                            if let Some(settings) = &player.settings {
-                                                settings.focus.focus(window);
-                                            }
-                                        }
-                                        player.stopped_torrents.clear();
+                                        player.clear_bt_cache(window, cx);
                                         cx.notify();
                                     }))
                                 }),
@@ -271,21 +432,201 @@ impl Player {
             )
     }
 
+    fn clear_bt_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.torrent.is_some() {
+            self.save_library();
+            self.reset_media(window, cx);
+            self.close_mini(cx);
+            self.error = None;
+            if let Some(settings) = &self.settings {
+                settings.focus.focus(window);
+            }
+        }
+        self.stopped_torrents.clear();
+    }
+
+    fn choose_settings_directory(
+        &mut self,
+        cache: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                if cache {
+                    "选择 BT 缓存目录"
+                } else {
+                    "选择截图保存目录"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            if let Ok(Ok(Some(paths))) = selection.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = view.update_in(cx, |player, window, cx| {
+                    if cache {
+                        if player.library.cache_directory.as_ref() != Some(&path) {
+                            player.clear_bt_cache(window, cx);
+                        }
+                        player.library.cache_directory = Some(path);
+                    } else {
+                        player.library.snapshot_directory = Some(path);
+                    }
+                    player.save_library();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn snapshot_settings(&self, cx: &Context<Self>) -> gpui::Div {
+        section("截图")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child(
+                        self.library.snapshot_directory.as_ref().map_or_else(
+                            || "当前文件目录".to_owned(),
+                            |path| path.display().to_string(),
+                        ),
+                    ))
+                    .child(
+                        button("choose-snapshot-directory", ButtonState::Default)
+                            .child("更换")
+                            .on_click(cx.listener(|player, _, window, cx| {
+                                player.choose_settings_directory(false, window, cx);
+                            })),
+                    ),
+            )
+            .child(choices(
+                cx,
+                "保存格式",
+                self.library.snapshot_format,
+                [(SnapshotFormat::Png, "PNG"), (SnapshotFormat::Jpeg, "JPEG")],
+                true,
+                |player, format, _, _| {
+                    player.library.snapshot_format = format;
+                    player.save_library();
+                },
+            ))
+            .child(choices(
+                cx,
+                "截图方式",
+                self.library.snapshot_mode,
+                [
+                    (SnapshotMode::SaveAs, "另存为"),
+                    (SnapshotMode::Copy, "复制到剪贴板"),
+                    (SnapshotMode::SaveAndCopy, "保存并复制"),
+                ],
+                true,
+                |player, mode, _, _| {
+                    player.library.snapshot_mode = mode;
+                    player.save_library();
+                },
+            ))
+            .child(
+                div().flex().child(
+                    button("reset-snapshot-settings", ButtonState::Default)
+                        .child("恢复默认")
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            player.library.snapshot_directory = None;
+                            player.library.snapshot_format = SnapshotFormat::default();
+                            player.library.snapshot_mode = SnapshotMode::default();
+                            player.save_library();
+                            cx.notify();
+                        })),
+                ),
+            )
+    }
+
     #[cfg(target_os = "windows")]
     fn association_settings(&self, settings: &Settings, cx: &Context<Self>) -> gpui::Div {
+        use crate::library::{AUDIO_EXTENSIONS, VIDEO_EXTENSIONS};
+
+        let all = || VIDEO_EXTENSIONS.iter().chain(AUDIO_EXTENSIONS);
         section("默认播放器")
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("在 Windows 默认应用中选择由 Solo Player 打开的音视频格式。"),
+                    .child("选择要注册的格式，再到 Windows 默认应用确认。"),
+            )
+            .child(
+                div().flex().flex_wrap().gap_1().children(
+                    ["全选", "全不选", "视频", "音频"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, label)| {
+                            button(("association-filter", index), ButtonState::Default)
+                                .child(label)
+                                .on_click(cx.listener(move |player, _, _, cx| {
+                                    let formats = match index {
+                                        0 => all().copied().collect(),
+                                        1 => Vec::new(),
+                                        2 => VIDEO_EXTENSIONS.to_vec(),
+                                        _ => AUDIO_EXTENSIONS.to_vec(),
+                                    };
+                                    player.library.associated_extensions =
+                                        formats.into_iter().map(str::to_owned).collect();
+                                    player.save_library();
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+            )
+            .children(
+                [("视频", VIDEO_EXTENSIONS), ("音频", AUDIO_EXTENSIONS)]
+                    .into_iter()
+                    .map(|(label, formats)| {
+                        section(label).child(div().flex().flex_wrap().gap_1().children(
+                            formats.iter().copied().map(|format| {
+                                let selected = self
+                                    .library
+                                    .associated_extensions
+                                    .iter()
+                                    .any(|ext| ext == format);
+                                button(
+                                    SharedString::from(format!("association-{format}")),
+                                    ButtonState::selected(selected),
+                                )
+                                .child(format!(".{format}"))
+                                .on_click(cx.listener(
+                                    move |player, _, _, cx| {
+                                        if selected {
+                                            player
+                                                .library
+                                                .associated_extensions
+                                                .retain(|ext| ext != format);
+                                        } else {
+                                            player
+                                                .library
+                                                .associated_extensions
+                                                .push(format.to_owned());
+                                        }
+                                        player.save_library();
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                        ))
+                    }),
             )
             .child(
                 div().flex().child(
                     button("manage-associations", ButtonState::Default)
                         .child("打开默认应用")
                         .on_click(cx.listener(|player, _, _, cx| {
-                            match desktop::register_file_associations() {
+                            match desktop::register_file_associations(
+                                &player.library.associated_extensions,
+                            ) {
                                 Ok(()) => {
                                     player.settings.as_mut().unwrap().error = None;
                                     cx.open_url(
@@ -408,10 +749,79 @@ impl Player {
 
     fn playback_settings(&self, cx: &Context<Self>) -> gpui::Div {
         let player = self;
+        let steps = [3_u32, 5, 10, 15, 30].map(|seconds| (seconds, format!("{seconds} 秒")));
         div()
             .flex()
             .flex_col()
             .gap_6()
+            .child(
+                section("快进与快退")
+                    .child(choices(
+                        cx,
+                        "快进步长",
+                        self.library.seek_forward,
+                        steps.clone(),
+                        true,
+                        |player, seconds, _, _| {
+                            player.library.seek_forward = seconds;
+                            player.save_library();
+                        },
+                    ))
+                    .child(choices(
+                        cx,
+                        "快退步长",
+                        self.library.seek_backward,
+                        steps,
+                        true,
+                        |player, seconds, _, _| {
+                            player.library.seek_backward = seconds;
+                            player.save_library();
+                        },
+                    )),
+            )
+            .child(
+                section("播放进度")
+                    .child(
+                        option(
+                            "remember-position",
+                            "记住播放进度",
+                            self.library.remember_position,
+                            false,
+                        )
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            player.library.remember_position = !player.library.remember_position;
+                            player.save_library();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        option("exact-seek", "精确跳转", self.library.exact_seek, false).on_click(
+                            cx.listener(|player, _, _, cx| {
+                                player.library.exact_seek = !player.library.exact_seek;
+                                player.save_library();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(cfg!(target_os = "windows"), |this| {
+                        this.child(
+                            option(
+                                "pause-when-minimized",
+                                "最小化时暂停",
+                                self.library.pause_when_minimized,
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |player, _, _, cx| {
+                                    player.library.pause_when_minimized =
+                                        !player.library.pause_when_minimized;
+                                    player.save_library();
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }),
+            )
             .child(
                 section("播放")
                     .child(choices(
@@ -453,20 +863,14 @@ impl Player {
                         player.library.aspect_ratio,
                         [
                             (AspectRatio::Original, "原始"),
+                            (AspectRatio::Fill, "铺满"),
                             (AspectRatio::Wide, "16:9"),
                             (AspectRatio::Standard, "4:3"),
                             (AspectRatio::Square, "1:1"),
                             (AspectRatio::Ultrawide, "21:9"),
                         ],
                         true,
-                        |player, ratio, window, cx| {
-                            player.library.aspect_ratio = ratio;
-                            if player.slide.is_none() {
-                                player.leave_actual_size(window, cx);
-                            }
-                            player.save_library();
-                            cx.notify();
-                        },
+                        |player, ratio, window, cx| player.set_aspect_ratio(ratio, window, cx),
                     ))
                     .child(choices(
                         cx,
@@ -638,53 +1042,6 @@ fn option(
                 }),
         )
         .child(label)
-}
-
-fn shortcuts() -> gpui::Div {
-    let open = if cfg!(target_os = "macos") {
-        "⌘ O"
-    } else {
-        "Ctrl + O"
-    };
-    let link = if cfg!(target_os = "macos") {
-        "⌘ Shift O"
-    } else {
-        "Ctrl + Shift + O"
-    };
-    let settings = if cfg!(target_os = "macos") {
-        "⌘ ,"
-    } else {
-        "Ctrl + ,"
-    };
-    section("播放快捷键").children(
-        [
-            ("打开文件", open),
-            ("打开链接", link),
-            ("设置", settings),
-            ("播放或暂停", "空格"),
-            ("后退或前进 5 秒", "← / →"),
-            ("调节音量", "↑ / ↓"),
-            ("静音", "M"),
-            ("上一项或下一项", "Page Up / Page Down"),
-            ("停止", "X"),
-            ("全屏", "F"),
-            ("退出全屏", "Esc"),
-            ("字幕", "S"),
-            ("播放列表", "P"),
-            ("截图", "C"),
-            ("画中画", "I"),
-        ]
-        .into_iter()
-        .map(|(label, keys)| {
-            div()
-                .flex()
-                .justify_between()
-                .gap_3()
-                .text_sm()
-                .child(label)
-                .child(div().text_color(rgb(MUTED)).child(keys))
-        }),
-    )
 }
 
 fn choices<T: Copy + 'static>(

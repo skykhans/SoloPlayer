@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -131,17 +132,21 @@ pub fn is_photo(path: &Path) -> bool {
         })
 }
 
-pub const AUDIO_VIDEO_EXTENSIONS: &[&str] = &[
+pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "ts", "m2ts", "wmv", "rmvb", "flv",
-    "ogv", "y4m", "mp3", "aac", "m4a", "flac", "wav", "ogg", "opus", "aiff", "alac", "wma", "ape",
-    "ac3", "dts",
+    "ogv", "y4m",
+];
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "aac", "m4a", "flac", "wav", "ogg", "opus", "aiff", "alac", "wma", "ape", "ac3", "dts",
 ];
 
 pub fn is_audio_video(path: &Path) -> bool {
     path.extension()
         .and_then(|suffix| suffix.to_str())
         .is_some_and(|suffix| {
-            AUDIO_VIDEO_EXTENSIONS.contains(&suffix.to_ascii_lowercase().as_str())
+            let suffix = suffix.to_ascii_lowercase();
+            VIDEO_EXTENSIONS.contains(&suffix.as_str())
+                || AUDIO_EXTENSIONS.contains(&suffix.as_str())
         })
 }
 
@@ -272,16 +277,43 @@ fn history_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
 pub enum AspectRatio {
     #[default]
     Original,
+    Fill,
     Wide,
     Standard,
     Square,
     Ultrawide,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotMode {
+    #[default]
+    SaveAs,
+    Copy,
+    SaveAndCopy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+impl SnapshotFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+        }
+    }
+}
+
 impl AspectRatio {
     pub fn dimensions(self) -> Option<(i32, i32)> {
         match self {
-            Self::Original => None,
+            Self::Original | Self::Fill => None,
             Self::Wide => Some((16, 9)),
             Self::Standard => Some((4, 3)),
             Self::Square => Some((1, 1)),
@@ -302,6 +334,17 @@ pub struct Library {
     pub window_size: Option<(f32, f32)>,
     pub subtitle_language: String,
     pub aspect_ratio: AspectRatio,
+    pub seek_forward: u32,
+    pub seek_backward: u32,
+    pub remember_position: bool,
+    pub exact_seek: bool,
+    pub pause_when_minimized: bool,
+    pub cache_directory: Option<PathBuf>,
+    pub snapshot_directory: Option<PathBuf>,
+    pub snapshot_format: SnapshotFormat,
+    pub snapshot_mode: SnapshotMode,
+    pub associated_extensions: Vec<String>,
+    pub shortcuts: BTreeMap<String, String>,
     pub clear_history_on_exit: bool,
     pub close_to_tray: bool,
     pub detect_clipboard_links: bool,
@@ -320,6 +363,21 @@ impl Default for Library {
             window_size: None,
             subtitle_language: String::new(),
             aspect_ratio: AspectRatio::default(),
+            seek_forward: 5,
+            seek_backward: 5,
+            remember_position: true,
+            exact_seek: true,
+            pause_when_minimized: false,
+            cache_directory: None,
+            snapshot_directory: None,
+            snapshot_format: SnapshotFormat::default(),
+            snapshot_mode: SnapshotMode::default(),
+            associated_extensions: VIDEO_EXTENSIONS
+                .iter()
+                .chain(AUDIO_EXTENSIONS)
+                .map(|extension| (*extension).to_owned())
+                .collect(),
+            shortcuts: BTreeMap::new(),
             clear_history_on_exit: false,
             close_to_tray: false,
             detect_clipboard_links: false,
