@@ -266,7 +266,7 @@ impl Player {
 }
 
 pub(super) struct LinkInput {
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     pub(super) text: String,
     placeholder: &'static str,
     anchor: usize,

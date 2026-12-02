@@ -9,7 +9,8 @@ pub(super) struct Shortcut {
     pub label: &'static str,
     pub group: usize,
     pub default: &'static str,
-    bind: fn(&str) -> KeyBinding,
+    context: &'static str,
+    bind: fn(&str, &str) -> KeyBinding,
 }
 
 macro_rules! shortcut {
@@ -19,7 +20,8 @@ macro_rules! shortcut {
             label: $label,
             group: $group,
             default: $key,
-            bind: |key| KeyBinding::new(key, $action, Some($context)),
+            context: $context,
+            bind: |key, context| KeyBinding::new(key, $action, Some(context)),
         }
     };
 }
@@ -49,16 +51,32 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     shortcut!(RotateRight, "向右旋转", 1, "r", PLAYBACK),
     shortcut!(ActualSize, "原始尺寸", 1, "z", PLAYBACK),
     shortcut!(Open, "打开文件", 2, platform_key("cmd-o", "ctrl-o"), GLOBAL),
-    shortcut!(OpenLink, "打开链接", 2, platform_key("cmd-shift-o", "ctrl-shift-o"), GLOBAL),
+    shortcut!(
+        OpenLink,
+        "打开链接",
+        2,
+        platform_key("cmd-shift-o", "ctrl-shift-o"),
+        GLOBAL
+    ),
     shortcut!(ShowSidebar, "播放列表", 2, "p", PLAYBACK),
-    shortcut!(OpenSettings, "设置", 3, platform_key("cmd-,", "ctrl-,"), GLOBAL),
+    shortcut!(
+        OpenSettings,
+        "设置",
+        3,
+        platform_key("cmd-,", "ctrl-,"),
+        GLOBAL
+    ),
     shortcut!(ShowSubtitles, "字幕", 3, "s", PLAYBACK),
     shortcut!(Snapshot, "截图", 3, "c", PLAYBACK),
     shortcut!(PictureInPicture, "画中画", 3, "i", PLAYBACK),
 ];
 
 const fn platform_key(mac: &'static str, windows: &'static str) -> &'static str {
-    if cfg!(target_os = "macos") { mac } else { windows }
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        windows
+    }
 }
 
 impl Shortcut {
@@ -66,21 +84,38 @@ impl Shortcut {
         if self.default == "escape" {
             return self.default;
         }
-        library.shortcuts.get(self.id).map(String::as_str)
-            .filter(|key| !key.is_empty() && !key.chars().any(char::is_whitespace) && Keystroke::parse(key).is_ok())
+        library
+            .shortcuts
+            .get(self.id)
+            .map(String::as_str)
+            .filter(|key| {
+                !key.is_empty()
+                    && !key.chars().any(char::is_whitespace)
+                    && Keystroke::parse(key).is_ok()
+            })
             .unwrap_or(self.default)
     }
 
     pub fn matches(&self, stroke: &Keystroke, library: &Library) -> bool {
-        (self.bind)(self.key(library))
+        self.binding(library)
             .match_keystrokes(std::slice::from_ref(stroke))
             == Some(false)
+    }
+
+    fn binding(&self, library: &Library) -> KeyBinding {
+        let key = self.key(library);
+        let context = if key == self.default {
+            self.context
+        } else {
+            PLAYBACK
+        };
+        (self.bind)(key, context)
     }
 }
 
 pub(crate) fn bind(library: &Library, cx: &mut App) {
     cx.clear_key_bindings();
-    cx.bind_keys(SHORTCUTS.iter().map(|shortcut| (shortcut.bind)(shortcut.key(library))));
+    cx.bind_keys(SHORTCUTS.iter().map(|shortcut| shortcut.binding(library)));
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-q", crate::Quit, None)]);
 }

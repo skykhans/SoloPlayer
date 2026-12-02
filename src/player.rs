@@ -35,6 +35,7 @@ pub(crate) mod shortcuts;
 mod sidebar;
 mod slideshow;
 mod smart_subtitles;
+mod subtitles;
 mod tools;
 mod torrent_picker;
 mod video_export;
@@ -42,6 +43,7 @@ use export::ExportState;
 use settings::Settings;
 use sidebar::{HomePage, Page, Thumbnails};
 use slideshow::Slide;
+use subtitles::SubtitlePage;
 use video_export::VideoExportWindow;
 
 actions!(
@@ -153,10 +155,9 @@ pub struct Player {
     media_generation: u64,
     playback_menu: Option<menus::PlaybackMenu>,
     speed_input: Option<gpui::Entity<links::LinkInput>>,
-    picture_audio_tab: bool,
     subtitles: Vec<Track>,
-    last_subtitle: Option<i64>,
-    show_online_subtitles: bool,
+    subtitle_visible: bool,
+    subtitle_page: SubtitlePage,
     subtitle_status: SubtitleStatus,
     online_subtitles: online_subtitles::Search,
     smart: smart_subtitles::SmartSubtitles,
@@ -261,10 +262,9 @@ impl Player {
             media_generation: 0,
             playback_menu: None,
             speed_input: None,
-            picture_audio_tab: false,
             subtitles: Vec::new(),
-            last_subtitle: None,
-            show_online_subtitles: false,
+            subtitle_visible: true,
+            subtitle_page: SubtitlePage::Tracks,
             subtitle_status: SubtitleStatus::Idle,
             online_subtitles: online_subtitles::Search::default(),
             smart: smart_subtitles::SmartSubtitles::default(),
@@ -552,6 +552,9 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         self.home_menu_open = false;
+        if !self.has_source() && self.home_search.read(cx).focus.is_focused(window) {
+            self.focus.focus(window);
+        }
         self.save_library();
         let slide_paused = self.slide.is_some()
             && self.playback.paused
@@ -651,8 +654,8 @@ impl Player {
         self.reset_timeline(window);
         self.close_playback_menu(window);
         self.subtitles.clear();
-        self.last_subtitle = None;
-        self.show_online_subtitles = false;
+        self.subtitle_visible = true;
+        self.subtitle_page = SubtitlePage::Tracks;
         self.audio_tracks.clear();
         self.chapters.clear();
         self.metadata = Metadata::default();
@@ -877,20 +880,17 @@ impl Player {
         cx.notify();
     }
 
-    fn select_subtitle(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+    fn select_subtitle(&mut self, id: i64, cx: &mut Context<Self>) {
         if let Some(media) = &self.media {
-            match media.select_subtitle(id) {
+            match media
+                .select_subtitle(id)
+                .and_then(|()| media.show_subtitles(true))
+            {
                 Ok(()) => {
-                    self.last_subtitle = id.or_else(|| {
-                        self.subtitles
-                            .iter()
-                            .find(|track| track.selected)
-                            .map(|track| track.id)
-                    }).or(self.last_subtitle);
-                    if self.smart.busy() {
-                        self.smart.cancel();
-                    }
+                    self.smart.cancel();
                     self.subtitles = media.subtitles();
+                    self.subtitle_visible = true;
+                    self.subtitle_status = SubtitleStatus::Idle;
                     cx.notify();
                 }
                 Err(error) => self.subtitle_failed(error, cx),
@@ -919,14 +919,14 @@ impl Player {
             action_button(
                 "rotate-left",
                 Icon::RotateLeft,
-                "左转 90° · Shift+R",
+                "左转 90°",
                 RotateLeft,
                 ready,
             ),
             action_button(
                 "rotate-right",
                 Icon::RotateRight,
-                "右转 90° · R",
+                "右转 90°",
                 RotateRight,
                 ready,
             ),
@@ -1041,15 +1041,19 @@ impl Player {
         match result {
             Ok((state, frame, seek_result)) => {
                 let previous = std::mem::replace(&mut self.playback, state);
-                let caption_changed =
-                    self.smart.text(previous.position) != self.smart.text(state.position);
+                let caption_changed = self.subtitle_visible
+                    && self.smart.text(previous.position) != self.smart.text(state.position);
                 let subtitle_result = media.take_subtitle_result();
                 if (!previous.ready && state.ready) || matches!(subtitle_result, Some(Ok(()))) {
                     self.subtitles = media.subtitles();
                 }
                 if let Some(result) = subtitle_result {
-                    self.subtitle_status = match result {
-                        Ok(()) => SubtitleStatus::Idle,
+                    self.subtitle_status = match result.and_then(|()| media.show_subtitles(true)) {
+                        Ok(()) => {
+                            self.subtitle_visible = true;
+                            self.subtitle_page = SubtitlePage::Tracks;
+                            SubtitleStatus::Idle
+                        }
                         Err(error) => SubtitleStatus::Failed(format!("无法加载字幕 · {error}")),
                     };
                     cx.notify();
@@ -1227,165 +1231,6 @@ impl Player {
             self.library.speed = speed;
             self.save_library();
         }
-    }
-
-    fn subtitle_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pending = matches!(self.subtitle_status, SubtitleStatus::Loading)
-            || self.smart.busy()
-            || self.online_subtitles.busy();
-        let status = match &self.subtitle_status {
-            SubtitleStatus::Idle => None,
-            SubtitleStatus::Loading => Some(("正在加载字幕", MUTED)),
-            SubtitleStatus::Failed(error) => Some((error.as_str(), 0xffbc9a)),
-        };
-        let choices = std::iter::once((
-            None,
-            "关闭字幕".to_owned(),
-            !self.smart.busy() && !self.subtitles.iter().any(|track| track.selected),
-        ))
-        .chain(
-            self.subtitles
-                .iter()
-                .map(|track| (Some(track.id), track.label.clone(), track.selected)),
-        );
-        let selected = self.subtitles.iter().find(|track| track.selected);
-        div()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pb_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::Subtitles.element(TEXT))
-                            .child("字幕"),
-                    )
-                    .child(
-                        button(
-                            "subtitle-visibility",
-                            (!pending && !self.subtitles.is_empty()).into(),
-                        )
-                        .child(if selected.is_some() {
-                            "关闭"
-                        } else {
-                            "开启"
-                        })
-                        .when(
-                            !pending && !self.subtitles.is_empty(),
-                            |this| {
-                                this.on_click(cx.listener(|player, _, _, cx| {
-                                    let id = if player.subtitles.iter().any(|track| track.selected)
-                                    {
-                                        None
-                                    } else {
-                                        player.subtitles.iter()
-                                            .find(|track| Some(track.id) == player.last_subtitle)
-                                            .or_else(|| player.subtitles.first())
-                                            .map(|track| track.id)
-                                    };
-                                    player.select_subtitle(id, cx);
-                                }))
-                            },
-                        ),
-                    ),
-            )
-            .when(self.playback.video && !self.album_art, |this| {
-                this.child(div().flex().gap_1().children(
-                    [(false, "全部"), (true, "在线")].map(|(online, title)| {
-                        button(("subtitle-page", usize::from(online)), ButtonState::selected(self.show_online_subtitles == online))
-                            .child(title)
-                            .on_click(cx.listener(move |player, _, _, cx| {
-                                player.show_online_subtitles = online;
-                                cx.notify();
-                            }))
-                    }),
-                ))
-            })
-            .when(self.show_online_subtitles, |this| {
-                this.child(self.search_subtitle_button(!pending, cx))
-                    .child(self.online_subtitle_results(!pending, cx))
-            })
-            .when(!self.show_online_subtitles, |this| this.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        icon_button("add-subtitle", Icon::Folder, "打开字幕文件", !pending).when(
-                            !pending,
-                            |this| {
-                                this.on_click(cx.listener(|player, _, window, cx| {
-                                    player.pick(Picker::Subtitle, window, cx)
-                                }))
-                            },
-                        ),
-                    )
-                    .child(
-                        icon_button(
-                            "paste-subtitle",
-                            Icon::Link,
-                            "粘贴 HTTPS 字幕链接",
-                            !pending,
-                        )
-                        .when(!pending, |this| {
-                            this.on_click(cx.listener(|player, _, _, cx| player.paste_subtitle(cx)))
-                        }),
-                    )
-            )
-            .child(self.smart_buttons(cx))
-            .child(
-                div()
-                    .id("subtitle-tracks")
-                    .max_h(px(104.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(choices.enumerate().map(|(index, (id, label, selected))| {
-                        let button = if id.is_none() {
-                            icon_button(
-                                ("subtitle-track", index),
-                                Icon::SubtitlesOff,
-                                label,
-                                if pending {
-                                    ButtonState::Disabled
-                                } else {
-                                    ButtonState::selected(selected)
-                                },
-                            )
-                        } else {
-                            button(
-                                ("subtitle-track", index),
-                                if pending {
-                                    ButtonState::Disabled
-                                } else {
-                                    ButtonState::selected(selected)
-                                },
-                            )
-                            .child(label)
-                        };
-                        button
-                            .max_w_full()
-                            .overflow_hidden()
-                            .when(!pending, |this| {
-                                this.on_click(cx.listener(move |player, _, _, cx| {
-                                    player.select_subtitle(id, cx)
-                                }))
-                            })
-                    })),
-            ))
-            .when_some(status, |this, (text, color)| {
-                this.child(
-                    div()
-                        .px_2()
-                        .text_sm()
-                        .text_color(rgb(color))
-                        .child(text.to_owned()),
-                )
-            })
     }
 
     fn reset_timeline(&mut self, window: &mut Window) {
@@ -1680,13 +1525,13 @@ impl Player {
             })
     }
 
-    fn controls(&self, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Div {
+    fn controls(&self, fullscreen: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let (play_icon, play_label) = if self.playback.ended {
-            (Icon::Replay, "重播 · 空格")
+            (Icon::Replay, "重播")
         } else if self.playback.ready && !self.playback.paused {
-            (Icon::Pause, "暂停 · 空格")
+            (Icon::Pause, "暂停")
         } else {
-            (Icon::Play, "播放 · 空格")
+            (Icon::Play, "播放")
         };
         let photo = self.slide.is_some();
         let play_enabled = self.playback.ready
@@ -1699,11 +1544,7 @@ impl Player {
             .child(action_button(
                 "previous",
                 Icon::Previous,
-                if photo {
-                    "上一张 · ←"
-                } else {
-                    "上一项 · Page Up"
-                },
+                if photo { "上一张" } else { "上一项" },
                 Previous,
                 self.queue.current.is_some_and(|index| index > 0)
                     || self.queue.order.wraps() && !self.queue.items.is_empty(),
@@ -1712,7 +1553,7 @@ impl Player {
                 this.child(action_button(
                     "back",
                     Icon::Back,
-                    &format!("后退 {} 秒 · ←", self.library.seek_backward),
+                    &format!("后退 {} 秒", self.library.seek_backward),
                     Back,
                     self.playback.duration > 0.0,
                 ))
@@ -1728,7 +1569,7 @@ impl Player {
                 this.child(action_button(
                     "forward",
                     Icon::Forward,
-                    &format!("前进 {} 秒 · →", self.library.seek_forward),
+                    &format!("前进 {} 秒", self.library.seek_forward),
                     Forward,
                     self.playback.duration > 0.0,
                 ))
@@ -1736,11 +1577,7 @@ impl Player {
             .child(action_button(
                 "next",
                 Icon::Next,
-                if photo {
-                    "下一张 · →"
-                } else {
-                    "下一项 · Page Down"
-                },
+                if photo { "下一张" } else { "下一项" },
                 Next,
                 self.queue.current.is_none_or(|index| {
                     index + 1 < self.queue.items.len() || self.queue.order.wraps()
@@ -1749,7 +1586,7 @@ impl Player {
             .child(action_button(
                 "stop",
                 Icon::Stop,
-                "停止 · X",
+                "停止",
                 Stop,
                 self.has_source(),
             ))
@@ -1777,17 +1614,25 @@ impl Player {
             .flex()
             .flex_wrap()
             .items_center()
+            .ml_auto()
             .gap_1()
             .when(photo, |this| this.children(self.rotation_buttons()))
             .when(!photo, |this| {
-                this.child(self.playback_menu_button(menus::PlaybackMenu::Speed, cx))
-                    .child(self.playback_menu_button(menus::PlaybackMenu::Picture, cx))
-                    .child(self.playback_menu_button(menus::PlaybackMenu::Subtitles, cx))
+                this.child(self.playback_menu_button(menus::PlaybackMenu::Speed, window, cx))
+                    .child(self.playback_menu_button(menus::PlaybackMenu::Picture, window, cx))
+                    .child(self.playback_menu_button(menus::PlaybackMenu::Subtitles, window, cx))
             })
-            .child(self.playback_menu_button(menus::PlaybackMenu::Queue, cx))
+            .child(self.playback_menu_button(menus::PlaybackMenu::Queue, window, cx))
             .when(!photo, |this| {
-                this.child(self.playback_menu_button(menus::PlaybackMenu::Volume, cx))
+                this.child(self.playback_menu_button(menus::PlaybackMenu::Volume, window, cx))
             })
+            .child(action_button(
+                "playback-settings",
+                Icon::Settings,
+                "设置",
+                OpenSettings,
+                ButtonState::Transparent,
+            ))
             .child(action_button(
                 "fullscreen",
                 if fullscreen {
@@ -1798,7 +1643,7 @@ impl Player {
                 if fullscreen {
                     "退出全屏 · Esc"
                 } else {
-                    "全屏 · F"
+                    "全屏"
                 },
                 Fullscreen,
                 ButtonState::selected(fullscreen),
@@ -1833,6 +1678,7 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
         let export_available = self.can_export_video();
+        let compact_tools = window.viewport_size().height < px(460.0);
         #[cfg(not(target_os = "macos"))]
         let pointer_inside = window.is_window_hovered();
         #[cfg(target_os = "macos")]
@@ -2076,13 +1922,29 @@ impl Render for Player {
                         .inset_0()
                         .flex()
                         .flex_col()
-                        .child(div().flex().flex_1().min_h_0().items_center().pl_3().when(
-                            toolbar_visible
-                                && self.frame.is_some()
-                                && self.playback.video
-                                && !self.album_art,
-                            |this| this.child(self.playback_tools(export_available).max_h_full()),
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .items_center()
+                                .pl_3()
+                                .when(compact_tools && !fullscreen, |this| {
+                                    this.pt(px(TOOLBAR_HEIGHT))
+                                })
+                                .when(
+                                    toolbar_visible
+                                        && self.frame.is_some()
+                                        && self.playback.video
+                                        && !self.album_art,
+                                    |this| {
+                                        this.child(
+                                            self.playback_tools(export_available, compact_tools)
+                                                .max_h_full(),
+                                        )
+                                    },
+                                ),
+                        )
                         .child(
                             div()
                                 .flex_none()
@@ -2098,12 +1960,17 @@ impl Render for Player {
                                     this.child(
                                         div()
                                             .relative()
-                                            .child(self.controls(fullscreen, cx).occlude())
-                                            .when_some(self.playback_menu, |this, menu| {
-                                                this.child(
-                                                    self.render_playback_menu(menu, window, cx),
-                                                )
-                                            }),
+                                            .child(self.controls(fullscreen, window, cx).occlude())
+                                            .when_some(
+                                                self.playback_menu.filter(|menu| {
+                                                    menu.button_popup_width().is_none()
+                                                }),
+                                                |this, menu| {
+                                                    this.child(
+                                                        self.render_playback_menu(menu, window, cx),
+                                                    )
+                                                },
+                                            ),
                                     )
                                 }),
                         ),
@@ -2111,9 +1978,9 @@ impl Render for Player {
             })
             .when(sidebar_toggle_visible, |this| {
                 let (icon, label) = if self.sidebar_open {
-                    (Icon::Right, "收起侧边栏 · P")
+                    (Icon::Right, "收起侧边栏")
                 } else {
-                    (Icon::Left, "展开侧边栏 · P")
+                    (Icon::Left, "展开侧边栏")
                 };
                 this.child(
                     div()
@@ -2503,13 +2370,16 @@ impl Player {
             )
     }
 
-    fn playback_tools(&self, export_available: bool) -> gpui::Stateful<gpui::Div> {
+    fn playback_tools(&self, export_available: bool, compact: bool) -> gpui::Stateful<gpui::Div> {
+        let tool =
+            |button: gpui::Stateful<gpui::Div>| button.when(compact, |this| this.h(px(24.0)));
         div()
             .id("playback-tools")
             .flex()
             .flex_col()
             .items_center()
             .gap_1()
+            .when(compact, |this| this.gap_0p5())
             .p_1()
             .rounded_lg()
             .bg(gpui::rgba(0x141416b0))
@@ -2519,52 +2389,52 @@ impl Player {
                 self.frame.is_some() && self.playback.video && !self.album_art,
                 |this| {
                     this.when(self.slide.is_none(), |this| {
-                        this.children(self.rotation_buttons())
+                        this.children(self.rotation_buttons().map(tool))
                     })
-                    .child(action_button(
+                    .child(tool(action_button(
                         "snapshot",
                         Icon::Camera,
-                        "保存截图 · C",
+                        "保存截图",
                         Snapshot,
                         self.frame.is_some(),
-                    ))
+                    )))
                     .when(self.audio_export_source().is_some(), |this| {
-                        this.child(action_button(
+                        this.child(tool(action_button(
                             "extract-audio",
                             Icon::ExportAudio,
                             "提取当前音轨为 WAV",
                             ExtractAudio,
                             self.export_state.is_none(),
-                        ))
+                        )))
                     })
                     .when(export_available, |this| {
-                        this.child(action_button(
+                        this.child(tool(action_button(
                             "export-video",
                             Icon::ExportVideo,
                             "导出视频为 MP4",
                             ExportVideo,
                             ButtonState::selected(self.video_export.is_some()),
-                        ))
-                        .child(action_button(
+                        )))
+                        .child(tool(action_button(
                             "export-gif",
                             Icon::Gif,
                             "导出 GIF",
                             ExportGif,
                             true,
-                        ))
+                        )))
                     })
                     .when(self.slide.is_none(), |this| {
-                        this.child(action_button(
+                        this.child(tool(action_button(
                             "mini-window",
                             Icon::PictureInPicture,
                             if self.mini.is_some() {
-                                "关闭画中画 · I"
+                                "关闭画中画"
                             } else {
-                                "打开画中画 · I"
+                                "打开画中画"
                             },
                             PictureInPicture,
                             ButtonState::selected(self.mini.is_some()),
-                        ))
+                        )))
                     })
                 },
             )

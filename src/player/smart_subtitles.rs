@@ -16,6 +16,10 @@ pub(super) struct SmartSubtitles {
 }
 
 impl SmartSubtitles {
+    pub(super) fn live(&self) -> bool {
+        self.live
+    }
+
     pub fn busy(&self) -> bool {
         self.live || self.loading.is_some()
     }
@@ -81,12 +85,29 @@ impl Player {
         };
         self.smart.error = None;
         if live {
-            self.select_subtitle(None, cx);
-            if !self.subtitles.iter().any(|track| track.selected) {
-                self.smart.live = true;
+            let Some(media) = &self.media else {
+                return;
+            };
+            if let Err(error) = media.show_subtitles(false) {
+                self.subtitle_failed(error, cx);
+                return;
             }
+            self.smart.live = true;
+            self.subtitle_visible = true;
         } else if let Err(error) = self.start_speech_job(source, Scope::Batch) {
             self.smart.error = Some(error);
+        }
+        cx.notify();
+    }
+
+    fn stop_smart_subtitles(&mut self, cx: &mut Context<Self>) {
+        let live = self.smart.live;
+        self.smart.cancel();
+        if live
+            && let Some(media) = &self.media
+            && let Err(error) = media.show_subtitles(self.subtitle_visible)
+        {
+            self.subtitle_failed(error, cx);
         }
         cx.notify();
     }
@@ -118,7 +139,7 @@ impl Player {
             if let Some(error) = error {
                 self.smart.whisper = None;
                 if self.smart.busy() {
-                    self.smart.cancel();
+                    self.stop_smart_subtitles(cx);
                     self.smart.error = Some(error);
                     cx.notify();
                 }
@@ -138,7 +159,7 @@ impl Player {
                 }
                 Ok(Generated::Live(chunk, cues)) => self.smart.chunks.push((chunk, cues)),
                 Err(error) => {
-                    self.smart.cancel();
+                    self.stop_smart_subtitles(cx);
                     self.smart.error = Some(error);
                 }
             }
@@ -163,25 +184,20 @@ impl Player {
             .filter(|chunk| *chunk as f64 * speech::LIVE_SECONDS < source.duration);
         if let Some(chunk) = next {
             if let Err(error) = self.start_speech_job(source, Scope::Live(chunk)) {
-                self.smart.cancel();
+                self.stop_smart_subtitles(cx);
                 self.smart.error = Some(error);
             }
             cx.notify();
         }
     }
 
-    pub(super) fn smart_buttons(&self, cx: &mut Context<Self>) -> gpui::Div {
-        use sidebar::panel_button;
-
+    pub(super) fn smart_subtitle_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
         let ready = self.playback.ready
             && self.playback.duration > 0.0
             && self.path.is_some()
             && self.selected_audio().is_some();
         let busy = self.smart.busy();
-        let enabled = ready
-            && !busy
-            && !self.online_subtitles.busy()
-            && !matches!(self.subtitle_status, SubtitleStatus::Loading);
+        let enabled = ready && !busy && !self.online_subtitles.busy() && !self.subtitle_loading();
         let status = if let Some(error) = &self.smart.error {
             Some(error.as_str())
         } else if busy && !self.smart.live {
@@ -192,46 +208,70 @@ impl Player {
             } else {
                 "已开启实时智能字幕"
             })
+        } else if !ready {
+            Some("语音识别需要可读取的本地媒体和音轨")
         } else {
             None
         };
         div()
             .flex()
             .flex_col()
+            .gap_2()
+            .when(!busy, |this| {
+                this.child(
+                    button("speech-live", ButtonState::primary(enabled))
+                        .justify_start()
+                        .gap_2()
+                        .child(
+                            Icon::Waveform
+                                .element(if enabled { STAGE } else { MUTED })
+                                .size(px(16.0)),
+                        )
+                        .child("开启实时字幕")
+                        .when(enabled, |this| {
+                            this.on_click(cx.listener(|player, _, _, cx| {
+                                player.start_smart_subtitles(true, cx)
+                            }))
+                        }),
+                )
+                .child(
+                    button("speech-batch", enabled.into())
+                        .justify_start()
+                        .gap_2()
+                        .child(Icon::CaptionFile.element(MUTED).size(px(16.0)))
+                        .child("识别整段并加载字幕")
+                        .when(enabled, |this| {
+                            this.on_click(cx.listener(|player, _, _, cx| {
+                                player.start_smart_subtitles(false, cx)
+                            }))
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_1()
-                    .child(panel_button(
-                        "speech-batch",
-                        Icon::CaptionFile,
-                        "生成并加载整段智能字幕",
-                        enabled,
-                        cx,
-                        |player, _, cx| player.start_smart_subtitles(false, cx),
-                    ))
-                    .child(panel_button(
-                        "speech-live",
-                        Icon::Waveform,
-                        "开启边播边生成智能字幕",
-                        enabled,
-                        cx,
-                        |player, _, cx| player.start_smart_subtitles(true, cx),
-                    ))
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        button("speech-settings", ButtonState::Transparent)
+                            .child("识别设置")
+                            .on_click(cx.listener(|player, _, window, cx| {
+                                player.open_subtitle_settings(window, cx)
+                            })),
+                    )
                     .when(busy, |this| {
-                        this.child(panel_button(
-                            "speech-stop",
-                            Icon::Stop,
-                            "停止智能字幕",
-                            true,
-                            cx,
-                            |player, _, cx| {
-                                player.smart.cancel();
-                                cx.notify();
-                            },
-                        ))
+                        this.child(
+                            button("speech-stop", ButtonState::Default)
+                                .child(if self.smart.live {
+                                    "停止实时字幕"
+                                } else {
+                                    "取消识别"
+                                })
+                                .on_click(
+                                    cx.listener(|player, _, _, cx| player.stop_smart_subtitles(cx)),
+                                ),
+                        )
                     }),
             )
             .when_some(status, |this, status| {
@@ -250,7 +290,10 @@ impl Player {
     }
 
     pub(super) fn smart_caption(&self) -> Option<&str> {
-        if self.drag == Some(Slider::Progress) || self.seek_target.is_some() {
+        if !self.subtitle_visible
+            || self.drag == Some(Slider::Progress)
+            || self.seek_target.is_some()
+        {
             return None;
         }
         self.smart.text(self.playback.position)

@@ -516,9 +516,10 @@ impl Player {
                                         let source = player.library.history[index].source.clone();
                                         player.load_thumbnail(&source, window, cx);
                                         let image = player.thumbnails.image(&source);
-                                        div().pb_2().max_w(px(460.0)).child(
-                                            player.history_card(index, source, image, cx),
-                                        )
+                                        div()
+                                            .pb_2()
+                                            .max_w(px(460.0))
+                                            .child(player.history_card(index, source, image, cx))
                                     })
                                     .collect()
                             }),

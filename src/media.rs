@@ -657,16 +657,20 @@ impl Media {
             .collect()
     }
 
-    pub fn select_subtitle(&self, id: Option<i64>) -> Result<()> {
+    pub fn select_subtitle(&self, id: i64) -> Result<()> {
         self.select_track(c"sid", id)
     }
 
-    pub fn select_audio(&self, id: i64) -> Result<()> {
-        self.select_track(c"aid", Some(id))
+    pub fn show_subtitles(&self, show: bool) -> Result<()> {
+        self.set_string(c"sub-visibility", if show { c"yes" } else { c"no" })
     }
 
-    fn select_track(&self, name: &CStr, id: Option<i64>) -> Result<()> {
-        let value = CString::new(id.map_or_else(|| "no".into(), |id| id.to_string())).unwrap();
+    pub fn select_audio(&self, id: i64) -> Result<()> {
+        self.select_track(c"aid", id)
+    }
+
+    fn select_track(&self, name: &CStr, id: i64) -> Result<()> {
+        let value = CString::new(id.to_string()).unwrap();
         self.set_string(name, &value)
     }
 

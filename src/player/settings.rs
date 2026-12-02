@@ -1,7 +1,7 @@
 use gpui::{KeyDownEvent, Keystroke, rgba};
 
-use super::*;
 use super::shortcuts::{self, GROUPS, SHORTCUTS};
+use super::*;
 use crate::library::{SnapshotFormat, SnapshotMode};
 use crate::speech::{LANGUAGES, Output, Translation};
 
@@ -50,6 +50,10 @@ impl Player {
 
     pub(super) fn open_shortcut_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_settings(Page::Shortcuts, window, cx);
+    }
+
+    pub(super) fn open_subtitle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(Page::Subtitles, window, cx);
     }
 
     fn show_settings(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -105,8 +109,11 @@ impl Player {
             .iter()
             .find(|shortcut| shortcut.id != id && shortcut.matches(stroke, &self.library))
         {
-            settings.shortcut_error =
-                Some(format!("{}已用于{}", shortcuts::label(&key), conflict.label));
+            settings.shortcut_error = Some(format!(
+                "{}已用于{}",
+                shortcuts::label(&key),
+                conflict.label
+            ));
         } else {
             let shortcut = SHORTCUTS.iter().find(|shortcut| shortcut.id == id).unwrap();
             if key == shortcut.default {
@@ -148,7 +155,12 @@ impl Player {
                     })),
             )
             .when_some(settings.shortcut_error.as_ref(), |this, error| {
-                this.child(div().text_sm().text_color(rgb(0xffbc9a)).child(error.clone()))
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xffbc9a))
+                        .child(error.clone()),
+                )
             })
             .children(
                 SHORTCUTS
@@ -166,11 +178,19 @@ impl Player {
                             .text_sm()
                             .child(shortcut.label)
                             .child(if shortcut.default == "escape" {
-                                div().px_3().text_color(rgb(MUTED)).child(key).into_any_element()
+                                div()
+                                    .px_3()
+                                    .text_color(rgb(MUTED))
+                                    .child(key)
+                                    .into_any_element()
                             } else {
                                 button(id, ButtonState::selected(editing))
                                     .min_w(px(96.0))
-                                    .child(if editing { "按新快捷键 · Esc 取消".into() } else { key })
+                                    .child(if editing {
+                                        "按新快捷键 · Esc 取消".into()
+                                    } else {
+                                        key
+                                    })
                                     .on_click(cx.listener(move |player, _, window, cx| {
                                         let settings = player.settings.as_mut().unwrap();
                                         settings.editing_shortcut = Some(id);
@@ -183,22 +203,30 @@ impl Player {
                     }),
             )
             .child(
-                button("reset-shortcuts", (!self.library.shortcuts.is_empty()).into())
-                    .child("恢复默认快捷键")
-                    .when(!self.library.shortcuts.is_empty(), |this| {
-                        this.on_click(cx.listener(|player, _, _, cx| {
-                            player.library.shortcuts.clear();
-                            let settings = player.settings.as_mut().unwrap();
-                            settings.editing_shortcut = None;
-                            settings.shortcut_error = None;
-                            shortcuts::bind(&player.library, cx);
-                            player.save_library();
-                            cx.notify();
-                        }))
-                    }),
+                button(
+                    "reset-shortcuts",
+                    (!self.library.shortcuts.is_empty()).into(),
+                )
+                .child("恢复默认快捷键")
+                .when(!self.library.shortcuts.is_empty(), |this| {
+                    this.on_click(cx.listener(|player, _, _, cx| {
+                        player.library.shortcuts.clear();
+                        let settings = player.settings.as_mut().unwrap();
+                        settings.editing_shortcut = None;
+                        settings.shortcut_error = None;
+                        shortcuts::bind(&player.library, cx);
+                        player.save_library();
+                        cx.notify();
+                    }))
+                }),
             )
             .when_some(self.library_error.as_ref(), |this, error| {
-                this.child(div().text_sm().text_color(rgb(0xffbc9a)).child(error.clone()))
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xffbc9a))
+                        .child(error.clone()),
+                )
             })
     }
 
@@ -231,7 +259,11 @@ impl Player {
             .key_context("Settings")
             .track_focus(&settings.focus)
             .on_key_down(cx.listener(|player, event: &KeyDownEvent, window, cx| {
-                if let Some(id) = player.settings.as_ref().and_then(|settings| settings.editing_shortcut) {
+                if let Some(id) = player
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| settings.editing_shortcut)
+                {
                     if !event.is_held {
                         player.capture_shortcut(id, &event.keystroke, cx);
                     }

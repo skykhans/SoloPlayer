@@ -7,7 +7,7 @@ use crate::online_subtitles::{self, Match};
 pub(super) struct Search {
     matches: Vec<Match>,
     task: Option<gpui::Task<()>>,
-    status: Option<String>,
+    status: Option<Result<String, String>>,
 }
 
 impl Search {
@@ -34,7 +34,7 @@ impl Player {
         let path = self.path.clone();
         self.subtitle_status = SubtitleStatus::Idle;
         self.online_subtitles.matches.clear();
-        self.online_subtitles.status = Some(format!("正在搜索字幕 · {title}"));
+        self.online_subtitles.status = Some(Ok(format!("正在搜索字幕 · {title}")));
         self.online_subtitles.task = Some(cx.spawn(async move |view, cx| {
             let response = cx
                 .background_executor()
@@ -51,27 +51,11 @@ impl Player {
                 player.online_subtitles.status = None;
                 match response {
                     Ok(results) if results.is_empty() => {
-                        player.online_subtitles.status = Some("没有找到符合条件的在线字幕".into());
+                        player.online_subtitles.status =
+                            Some(Ok("没有找到符合条件的在线字幕".into()));
                     }
-                    Ok(results) => {
-                        let automatic = results
-                            .iter()
-                            .find(|result| result.moviehash_match)
-                            .or_else(|| {
-                                let mut exact = results
-                                    .iter()
-                                    .filter(|result| result.release.eq_ignore_ascii_case(&stem));
-                                let first = exact.next()?;
-                                exact.next().is_none().then_some(first)
-                            })
-                            .and_then(Match::file)
-                            .map(|(id, name)| (id, name.to_owned()));
-                        player.online_subtitles.matches = results;
-                        if let Some((id, name)) = automatic {
-                            player.download_subtitle(id, name, cx);
-                        }
-                    }
-                    Err(error) => player.subtitle_failed(error, cx),
+                    Ok(results) => player.online_subtitles.matches = results,
+                    Err(error) => player.online_subtitles.status = Some(Err(error)),
                 }
                 cx.notify();
             });
@@ -81,7 +65,7 @@ impl Player {
 
     fn download_subtitle(&mut self, id: u64, name: String, cx: &mut Context<Self>) {
         self.subtitle_status = SubtitleStatus::Idle;
-        self.online_subtitles.status = Some(format!("正在获取字幕 · {name}"));
+        self.online_subtitles.status = Some(Ok(format!("正在获取字幕 · {name}")));
         self.online_subtitles.task = Some(cx.spawn(async move |view, cx| {
             let response = cx
                 .background_executor()
@@ -92,7 +76,7 @@ impl Player {
                 player.online_subtitles.status = None;
                 match response {
                     Ok(url) => player.add_subtitle(url.as_str(), &name, cx),
-                    Err(error) => player.subtitle_failed(error, cx),
+                    Err(error) => player.online_subtitles.status = Some(Err(error)),
                 }
                 cx.notify();
             });
@@ -100,67 +84,74 @@ impl Player {
         cx.notify();
     }
 
-    pub(super) fn search_subtitle_button(
-        &self,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        icon_button(
-            "online-subtitles",
-            Icon::Search,
-            "搜索并匹配在线字幕",
-            enabled,
-        )
-        .when(enabled, |this| {
-            this.on_click(cx.listener(|player, _, _, cx| player.search_subtitles(cx)))
-        })
-    }
-
-    pub(super) fn online_subtitle_results(
-        &self,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    pub(super) fn online_subtitle_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let enabled =
+            !self.subtitle_loading() && !self.online_subtitles.busy() && !self.smart.busy();
         div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                button("online-subtitles", enabled.into())
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .gap_2()
+                    .child(Icon::Search.element(TEXT).size(px(16.0)))
+                    .child("搜索当前媒体")
+                    .when(enabled, |this| {
+                        this.on_click(cx.listener(|player, _, _, cx| player.search_subtitles(cx)))
+                    }),
+            )
             .when_some(self.online_subtitles.status.as_ref(), |this, status| {
+                let (message, color) = match status {
+                    Ok(message) => (message, MUTED),
+                    Err(message) => (message, 0xffbc9a),
+                };
                 this.child(
                     div()
-                        .px_2()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child(status.clone()),
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(message.clone()),
                 )
             })
             .when(!self.online_subtitles.matches.is_empty(), |this| {
                 this.child(
-                    div()
-                        .id("online-subtitle-results")
-                        .max_h(px(90.0))
-                        .overflow_y_scroll()
-                        .children(self.online_subtitles.matches.iter().filter_map(|result| {
-                            let (id, name) = result.file()?;
-                            let label = if result.release.is_empty() {
-                                name
-                            } else {
-                                &result.release
-                            };
-                            let name = name.to_owned();
-                            Some(
-                                button(("online-subtitle", id as usize), enabled.into())
-                                    .w_full()
-                                    .child(
+                    div().children(self.online_subtitles.matches.iter().filter_map(|result| {
+                        let (id, name) = result.file()?;
+                        let label = if result.release.is_empty() {
+                            name
+                        } else {
+                            &result.release
+                        };
+                        let name = name.to_owned();
+                        Some(
+                            button(("online-subtitle", id as usize), enabled.into())
+                                .w_full()
+                                .justify_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!("{} · {label}", result.language)),
+                                )
+                                .when(result.moviehash_match, |this| {
+                                    this.child(
                                         div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .child(format!("{} · {label}", result.language)),
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(rgb(ACCENT))
+                                            .child("文件匹配"),
                                     )
-                                    .when(enabled, |this| {
-                                        this.on_click(cx.listener(move |player, _, _, cx| {
-                                            player.download_subtitle(id, name.clone(), cx);
-                                        }))
-                                    }),
-                            )
-                        })),
+                                })
+                                .when(enabled, |this| {
+                                    this.on_click(cx.listener(move |player, _, _, cx| {
+                                        player.download_subtitle(id, name.clone(), cx);
+                                    }))
+                                }),
+                        )
+                    })),
                 )
             })
     }
