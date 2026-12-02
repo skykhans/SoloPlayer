@@ -38,6 +38,7 @@ pub struct Stream {
 pub enum Event {
     ChooseFile(Vec<File>, oneshot::Sender<usize>),
     StreamReady(Stream),
+    SourcesUnavailable(bool),
 }
 
 pub struct Worker {
@@ -227,8 +228,32 @@ async fn serve(
     {
         return Ok(());
     }
-    server
-        .make_http_api_and_run(listener, None)
-        .await
-        .map_err(|error| format!("BT 本地串流中断 · {error:#}"))
+    let watch_sources = async {
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            Duration::from_secs(1),
+        );
+        let mut unavailable = false;
+        loop {
+            interval.tick().await;
+            let stats = handle.stats();
+            let next = !stats.finished
+                && stats.live.is_some_and(|live| {
+                    let peers = live.snapshot.peer_stats;
+                    peers.live == 0 && peers.connecting == 0 && peers.queued == 0
+                });
+            if next != unavailable {
+                unavailable = next;
+                if send.send(Ok(Event::SourcesUnavailable(unavailable))).is_err() {
+                    break;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        result = server.make_http_api_and_run(listener, None) => {
+            result.map_err(|error| format!("BT 本地串流中断 · {error:#}"))
+        }
+        () = watch_sources => Ok(()),
+    }
 }

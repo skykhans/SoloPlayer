@@ -116,6 +116,7 @@ pub struct Player {
     media: Option<Media>,
     torrent: Option<torrent::Worker>,
     torrent_picker: Option<torrent_picker::FilePicker>,
+    torrent_sources_unavailable: bool,
     ed2k_download: Option<(ed2k::Download, f64)>,
     resume_torrent: bool,
     stopped_torrents: Vec<torrent::Worker>,
@@ -210,6 +211,7 @@ impl Player {
             media: None,
             torrent: None,
             torrent_picker: None,
+            torrent_sources_unavailable: false,
             ed2k_download: None,
             resume_torrent: false,
             stopped_torrents: Vec::new(),
@@ -565,6 +567,7 @@ impl Player {
     }
 
     fn stop_torrent(&mut self) {
+        self.torrent_sources_unavailable = false;
         if let Some(mut worker) = self.torrent.take() {
             worker.cancel();
             self.stopped_torrents.push(worker);
@@ -597,6 +600,10 @@ impl Player {
                     return Ok(None);
                 }
                 torrent::Event::StreamReady(stream) => stream,
+                torrent::Event::SourcesUnavailable(unavailable) => {
+                    self.torrent_sources_unavailable = unavailable;
+                    return Ok(None);
+                }
             };
             let Some(Source::Torrent(input, file)) = &self.source else {
                 unreachable!("active BT source");
@@ -639,6 +646,14 @@ impl Player {
             }
         }
         cx.notify();
+    }
+
+    fn torrent_buffering_message(&self) -> &'static str {
+        if self.torrent_sources_unavailable {
+            "暂未连接到可用 BT 种源"
+        } else {
+            "正在缓冲 BT 分片"
+        }
     }
 
     fn next_item(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1775,7 +1790,7 @@ impl Render for Player {
                 ("无法播放", error.clone())
             } else if self.torrent.is_some() {
                 let status = if self.media.is_some() {
-                    "正在缓冲 BT 分片"
+                    self.torrent_buffering_message()
                 } else {
                     "正在获取 BT 文件列表"
                 };
@@ -2098,8 +2113,10 @@ impl Render for Player {
                             .flatten()
                     })
                     .or_else(|| {
-                        (self.torrent.is_some() && self.playback.buffering)
-                            .then_some("正在缓冲 BT 分片")
+                        ((self.frame.is_some() || audio)
+                            && self.torrent.is_some()
+                            && self.playback.buffering)
+                            .then(|| self.torrent_buffering_message())
                     }),
                 |this, message| {
                     this.child(
