@@ -1,15 +1,19 @@
 #[cfg(target_os = "windows")]
 mod windows_desktop {
-    use std::{cell::Cell, os::windows::ffi::OsStrExt, rc::Rc};
+    use std::{cell::Cell, os::windows::ffi::OsStrExt, path::PathBuf, rc::Rc};
 
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::{
         Win32::{
-            Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, WPARAM},
+            Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, WPARAM},
             Graphics::Dwm::{
                 DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+            },
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
             },
             System::Registry::{
                 HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
@@ -17,8 +21,10 @@ mod windows_desktop {
             },
             UI::{
                 Shell::{
-                    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-                    NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
+                    Common::COMDLG_FILTERSPEC, DefSubclassProc, FOS_ALLOWMULTISELECT,
+                    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog,
+                    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                    RemoveWindowSubclass, SIGDN_FILESYSPATH, SetWindowSubclass, Shell_NotifyIconW,
                 },
                 WindowsAndMessaging::{
                     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, ICON_SMALL,
@@ -331,6 +337,76 @@ mod windows_desktop {
             })();
             let _ = DestroyMenu(menu);
             result
+        }
+    }
+
+    pub(in crate::player) fn window_hwnd(window: &Window) -> isize {
+        hwnd(window).0 as isize
+    }
+
+    pub(in crate::player) fn pick_filtered_files(
+        owner_hwnd: isize,
+        title: &str,
+        filter_name: &str,
+        pattern: &str,
+        multiple: bool,
+    ) -> Result<Option<Vec<PathBuf>>, String> {
+        let to_wide = |text: &str| -> Vec<u16> {
+            text.encode_utf16().chain([0]).collect()
+        };
+        let title_w = to_wide(title);
+        let filter_name_w = to_wide(filter_name);
+        let pattern_w = to_wide(pattern);
+
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let should_uninit = com_hr.is_ok();
+            let result = (|| -> windows::core::Result<Option<Vec<PathBuf>>> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                let mut options = dialog.GetOptions()?;
+                options |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+                if multiple {
+                    options |= FOS_ALLOWMULTISELECT;
+                }
+                dialog.SetOptions(options)?;
+                dialog.SetTitle(PCWSTR(title_w.as_ptr()))?;
+                dialog.SetOkButtonLabel(PCWSTR(title_w.as_ptr()))?;
+                let specs = [COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(filter_name_w.as_ptr()),
+                    pszSpec: PCWSTR(pattern_w.as_ptr()),
+                }];
+                dialog.SetFileTypes(&specs)?;
+                dialog.SetFileTypeIndex(1)?;
+
+                if let Err(error) = dialog.Show(Some(HWND(owner_hwnd as *mut _))) {
+                    if error.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+
+                let items = dialog.GetResults()?;
+                let count = items.GetCount()?;
+                let mut paths = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    let item = items.GetItemAt(index)?;
+                    let raw = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                    let mut len = 0;
+                    while *raw.0.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(raw.0, len);
+                    let path = PathBuf::from(String::from_utf16_lossy(slice));
+                    CoTaskMemFree(Some(raw.0.cast()));
+                    paths.push(path);
+                }
+                Ok(Some(paths))
+            })();
+            if should_uninit {
+                CoUninitialize();
+            }
+            result.map_err(|error| error.to_string())
         }
     }
 }

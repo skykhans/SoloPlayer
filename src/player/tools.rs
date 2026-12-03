@@ -11,35 +11,55 @@ impl Player {
         if self.actual_size {
             self.leave_actual_size(window, cx);
         } else {
-            let Some(frame) = self
-                .frame
-                .as_ref()
-                .filter(|_| self.playback.video && !self.album_art)
-            else {
-                return;
-            };
-            self.actual_size = true;
-            if !window.is_fullscreen() && !window.is_maximized() {
-                let viewport = window.viewport_size();
-                let stage = self.stage_bounds.get().size;
-                let dimensions = self.media.as_ref().and_then(Media::video_size).map_or_else(
-                    || frame.size(0).map(|edge| px(u32::from(edge) as f32)),
-                    |(width, height)| size(px(width as f32), px(height as f32)),
-                );
-                let extra = size(viewport.width - stage.width, viewport.height - stage.height);
-                self.previous_viewport = Some(viewport);
-                resize_window(window, cx, false, move |available| {
-                    let scale = ((available.width - extra.width) / dimensions.width)
-                        .min((available.height - extra.height) / dimensions.height)
-                        .clamp(0.0, 1.0);
-                    size(
-                        (dimensions.width * scale + extra.width).max(px(MIN_WINDOW_WIDTH)),
-                        (dimensions.height * scale + extra.height).max(px(MIN_WINDOW_HEIGHT)),
-                    )
-                });
-            }
-            self.redraw = true;
+            self.set_window_scale(Some(1.0), window, cx);
         }
+    }
+
+    pub(super) fn set_window_scale(
+        &mut self,
+        scale_factor: Option<f32>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_scale) = scale_factor else {
+            self.leave_actual_size(window, cx);
+            cx.notify();
+            return;
+        };
+        let Some(frame) = self
+            .frame
+            .as_ref()
+            .filter(|_| self.playback.video && !self.album_art)
+        else {
+            return;
+        };
+        self.actual_size = (target_scale - 1.0).abs() < f32::EPSILON;
+        if !window.is_fullscreen() && !window.is_maximized() {
+            let viewport = window.viewport_size();
+            let stage = self.stage_bounds.get().size;
+            let dimensions = self.media.as_ref().and_then(Media::video_size).map_or_else(
+                || frame.size(0).map(|edge| px(u32::from(edge) as f32)),
+                |(width, height)| size(px(width as f32), px(height as f32)),
+            );
+            let target_dimensions = size(
+                dimensions.width * target_scale,
+                dimensions.height * target_scale,
+            );
+            let extra = size(viewport.width - stage.width, viewport.height - stage.height);
+            if self.previous_viewport.is_none() {
+                self.previous_viewport = Some(viewport);
+            }
+            resize_window(window, cx, false, move |available| {
+                let fit = ((available.width - extra.width) / target_dimensions.width)
+                    .min((available.height - extra.height) / target_dimensions.height)
+                    .clamp(0.0, 1.0);
+                size(
+                    (target_dimensions.width * fit + extra.width).max(px(MIN_WINDOW_WIDTH)),
+                    (target_dimensions.height * fit + extra.height).max(px(MIN_WINDOW_HEIGHT)),
+                )
+            });
+        }
+        self.redraw = true;
         cx.notify();
     }
 
@@ -86,19 +106,6 @@ impl Player {
             }
             media.set_number(property, value)
         });
-    }
-
-    pub(super) fn select_audio(&mut self, id: i64, cx: &mut Context<Self>) {
-        let previous = self.selected_audio().map(|track| track.id);
-        if self.control(cx, |media| media.select_audio(id))
-            && let Some(media) = &self.media
-        {
-            self.audio_tracks = media.audio_tracks();
-            self.metadata = media.metadata();
-            if previous != self.selected_audio().map(|track| track.id) {
-                self.smart_audio_changed();
-            }
-        }
     }
 
     pub(super) fn snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {

@@ -1,4 +1,6 @@
-use gpui::{KeyDownEvent, TitlebarOptions, WindowBounds, WindowOptions};
+use std::{cell::Cell, rc::Rc};
+
+use gpui::{Bounds, KeyDownEvent, Pixels, TitlebarOptions, WindowBounds, WindowOptions, canvas};
 
 use super::{export::ExportJob, *};
 use crate::{
@@ -136,6 +138,8 @@ pub(super) struct VideoExportWindow {
     audio_label: Option<String>,
     settings: Settings,
     editing: Option<(Field, bool)>,
+    range_bounds: Rc<Cell<Bounds<Pixels>>>,
+    dragging_range: Option<bool>,
     path: Option<PathBuf>,
     choosing_path: bool,
     job: Option<ExportJob>,
@@ -174,7 +178,13 @@ impl Player {
         self.video_export_spec().is_some()
     }
 
-    pub(super) fn open_video_export(&mut self, gif: bool, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn open_video_export(
+        &mut self,
+        gif: bool,
+        trim: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(handle) = self.video_export {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             return;
@@ -190,6 +200,12 @@ impl Player {
                 .position
                 .clamp(0.0, (video.duration - 1.0).max(0.0));
             video.length = 5.0_f64.min(video.duration - video.start);
+        } else if trim {
+            video.start = self
+                .playback
+                .position
+                .clamp(0.0, (video.duration - 1.0).max(0.0));
+            video.length = (video.duration - video.start).max(0.0);
         }
         let input = input.to_owned();
         let engine = engine.clone();
@@ -297,6 +313,8 @@ impl Player {
                 },
             },
             editing: None,
+            range_bounds: Rc::new(Cell::new(Bounds::default())),
+            dragging_range: None,
             path: None,
             choosing_path: false,
             job: None,
@@ -576,10 +594,72 @@ impl VideoExportWindow {
     }
 }
 
+impl VideoExportWindow {
+    fn parsed_range(&self) -> (f64, f64) {
+        let duration = self.video.duration.max(0.001);
+        let start = self
+            .settings
+            .start
+            .parse::<f64>()
+            .unwrap_or(0.0)
+            .clamp(0.0, (duration - 0.1).max(0.0));
+        let end = if self.settings.end.is_empty() {
+            duration
+        } else {
+            self.settings
+                .end
+                .parse::<f64>()
+                .unwrap_or(duration)
+                .clamp((start + 0.1).min(duration), duration)
+        };
+        (start, end)
+    }
+
+    fn set_range(&mut self, start: f64, end: f64, cx: &mut Context<Self>) {
+        let duration = self.video.duration.max(0.0);
+        let start = start.clamp(0.0, (duration - 0.1).max(0.0));
+        let end = end.clamp((start + 0.1).min(duration), duration);
+        self.settings.start = format!("{:.1}", start);
+        self.settings.end = if (end - duration).abs() < 0.05 {
+            String::new()
+        } else {
+            format!("{:.1}", end)
+        };
+        self.saved = None;
+        self.message = None;
+        cx.notify();
+    }
+
+    fn update_range_from_x(&mut self, x: Pixels, is_start: bool, cx: &mut Context<Self>) {
+        let bounds = self.range_bounds.get();
+        let width = f32::from(bounds.size.width).max(1.0);
+        let fraction = ((f32::from(x - bounds.left())) / width).clamp(0.0, 1.0) as f64;
+        let time = fraction * self.video.duration;
+        let (start, end) = self.parsed_range();
+        if is_start {
+            self.set_range(time.min((end - 0.5).max(0.0)), end, cx);
+        } else {
+            self.set_range(start, time.max((start + 0.5).min(self.video.duration)), cx);
+        }
+    }
+}
+
 impl Render for VideoExportWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.settings;
         let video = self.video;
+        let (range_start, range_end) = self.parsed_range();
+        let clip_duration = (range_end - range_start).max(0.0);
+        let start_frac = if video.duration > 0.0 {
+            (range_start / video.duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let end_frac = if video.duration > 0.0 {
+            (range_end / video.duration).clamp(start_frac as f64, 1.0) as f32
+        } else {
+            1.0
+        };
         let resolutions = RESOLUTIONS
             .into_iter()
             .map(|edge| match edge {
@@ -601,11 +681,27 @@ impl Render for VideoExportWindow {
         let can_start = self.enabled() && settings.apply(video).is_ok();
         let active = self.job.is_some();
         let cancelling = self.job.as_ref().is_some_and(ExportJob::cancelling);
+        let export_label = if settings.gif {
+            "导出 GIF"
+        } else {
+            "导出视频"
+        };
         div()
             .id("video-export-window")
             .track_focus(&self.focus)
             .size_full()
             .on_key_down(cx.listener(|view, event, window, cx| view.key_down(event, window, cx)))
+            .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                if let Some(is_start) = view.dragging_range {
+                    view.update_range_from_x(event.position.x, is_start, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _: &gpui::MouseUpEvent, _, _| {
+                    view.dragging_range = None;
+                }),
+            )
             .flex()
             .flex_col()
             .bg(rgb(SURFACE))
@@ -614,18 +710,29 @@ impl Render for VideoExportWindow {
             .gap_3()
             .child(
                 card()
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("源视频"))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(file_name(&self.input)),
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("源视频"))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(file_name(&self.input)),
+                            ),
                     )
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                        "{source_width} × {source_height}{source_fps} · {}",
-                        clock(video.duration)
-                    ))),
+                    .child(div().flex_none().text_xs().text_color(rgb(MUTED)).child(
+                        format!(
+                            "{source_width} × {source_height}{source_fps} · {}",
+                            clock(video.duration)
+                        ),
+                    )),
             )
             .child(
                 div()
@@ -633,6 +740,189 @@ impl Render for VideoExportWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        card()
+                            .text_sm()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child("片段范围"),
+                                            )
+                                            .child(div().text_xs().text_color(rgb(ACCENT)).child(
+                                                format!(
+                                                    "{} → {} (时长 {})",
+                                                    clock(range_start),
+                                                    clock(range_end),
+                                                    clock(clip_duration)
+                                                ),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                button("range-full", ButtonState::Default)
+                                                    .h(px(24.0))
+                                                    .px_2()
+                                                    .text_xs()
+                                                    .child("全片")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        let dur = view.video.duration;
+                                                        view.set_range(0.0, dur, cx);
+                                                    })),
+                                            )
+                                            .children([15.0, 30.0, 60.0].into_iter().map(|secs| {
+                                                button(
+                                                    ("range-preset", secs as u64),
+                                                    ButtonState::Default,
+                                                )
+                                                .h(px(24.0))
+                                                .px_2()
+                                                .text_xs()
+                                                .child(format!("{secs:.0}秒"))
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    let (start, _) = view.parsed_range();
+                                                    let end =
+                                                        (start + secs).min(view.video.duration);
+                                                    view.set_range(start, end, cx);
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("range-slider-track")
+                                    .relative()
+                                    .h(px(26.0))
+                                    .w_full()
+                                    .rounded_md()
+                                    .bg(rgb(0x1f1f22))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |view, event: &gpui::MouseDownEvent, _, cx| {
+                                                if !view.enabled() {
+                                                    return;
+                                                }
+                                                let bounds = view.range_bounds.get();
+                                                let width =
+                                                    f32::from(bounds.size.width).max(1.0);
+                                                let frac = (f32::from(
+                                                    event.position.x - bounds.left(),
+                                                ) / width)
+                                                    .clamp(0.0, 1.0);
+                                                let is_start = (frac - start_frac).abs()
+                                                    <= (frac - end_frac).abs();
+                                                view.dragging_range = Some(is_start);
+                                                view.update_range_from_x(
+                                                    event.position.x,
+                                                    is_start,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        canvas(
+                                            {
+                                                let range_bounds = self.range_bounds.clone();
+                                                move |bounds, _, _| range_bounds.set(bounds)
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(gpui::relative(start_frac))
+                                            .w(gpui::relative((end_frac - start_frac).max(0.01)))
+                                            .rounded_sm()
+                                            .bg(gpui::rgba(0xffbc7144))
+                                            .border_x_2()
+                                            .border_color(rgb(ACCENT)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child("起点"))
+                                    .child(
+                                        button("start-minus", ButtonState::Default)
+                                            .h(px(26.0))
+                                            .px_2()
+                                            .text_xs()
+                                            .child("-1s")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                let (s, e) = view.parsed_range();
+                                                view.set_range(s - 1.0, e, cx);
+                                            })),
+                                    )
+                                    .child(self.numeric(Field::Start, &settings.start, "起点", cx))
+                                    .child(
+                                        button("start-plus", ButtonState::Default)
+                                            .h(px(26.0))
+                                            .px_2()
+                                            .text_xs()
+                                            .child("+1s")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                let (s, e) = view.parsed_range();
+                                                view.set_range(s + 1.0, e, cx);
+                                            })),
+                                    )
+                                    .child(div().mx_1().text_color(rgb(MUTED)).child("→"))
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child("终点"))
+                                    .child(
+                                        button("end-minus", ButtonState::Default)
+                                            .h(px(26.0))
+                                            .px_2()
+                                            .text_xs()
+                                            .child("-1s")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                let (s, e) = view.parsed_range();
+                                                view.set_range(s, e - 1.0, cx);
+                                            })),
+                                    )
+                                    .child(self.numeric(Field::End, &settings.end, "到末尾", cx))
+                                    .child(
+                                        button("end-plus", ButtonState::Default)
+                                            .h(px(26.0))
+                                            .px_2()
+                                            .text_xs()
+                                            .child("+1s")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                let (s, e) = view.parsed_range();
+                                                view.set_range(s, e + 1.0, cx);
+                                            })),
+                                    )
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child("秒")),
+                            ),
+                    )
                     .child(
                         card()
                             .text_sm()
@@ -645,13 +935,6 @@ impl Render for VideoExportWindow {
                                 cx,
                                 |settings, index| settings.gif = index == 1,
                             ))
-                            .child(
-                                row("导出范围")
-                                    .child(self.numeric(Field::Start, &settings.start, "起点", cx))
-                                    .child("–")
-                                    .child(self.numeric(Field::End, &settings.end, "到末尾", cx))
-                                    .child(div().text_color(rgb(MUTED)).child("秒")),
-                            )
                             .child(self.options(
                                 "resolution",
                                 "分辨率",
@@ -819,24 +1102,38 @@ impl Render for VideoExportWindow {
                         )
                     })
                     .when(active, |this| {
-                        this.child(self.control_button(
-                            "cancel",
-                            Icon::Close,
-                            "取消导出",
-                            !cancelling,
-                            cx,
-                            |view, _, _| view.job.as_ref().expect("running video export").cancel(),
-                        ))
+                        this.child(
+                            button("cancel", (!cancelling).into())
+                                .h(px(36.0))
+                                .px_4()
+                                .gap_1p5()
+                                .child(Icon::Close.element(TEXT).size(px(15.0)))
+                                .child("取消导出")
+                                .when(!cancelling, |this| {
+                                    this.on_click(cx.listener(|view, _, _, _| {
+                                        view.job.as_ref().expect("running video export").cancel()
+                                    }))
+                                }),
+                        )
                     })
                     .when(!active, |this| {
-                        this.child(self.control_button(
-                            "export",
-                            Icon::ExportVideo,
-                            "开始导出 · Enter",
-                            ButtonState::primary(can_start),
-                            cx,
-                            |view, window, cx| view.start(window, cx),
-                        ))
+                        this.child(
+                            button("export", ButtonState::primary(can_start))
+                                .h(px(36.0))
+                                .px_4()
+                                .gap_1p5()
+                                .child(
+                                    Icon::ExportVideo
+                                        .element(if can_start { STAGE } else { MUTED })
+                                        .size(px(16.0)),
+                                )
+                                .child(export_label)
+                                .when(can_start, |this| {
+                                    this.on_click(cx.listener(|view, _, window, cx| {
+                                        view.start(window, cx)
+                                    }))
+                                }),
+                        )
                     }),
             )
             .when(active || self.percent == 100, |this| {

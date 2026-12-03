@@ -169,6 +169,7 @@ pub struct Track {
 }
 
 pub struct Chapter {
+    #[allow(dead_code)]
     pub title: String,
     pub seconds: f64,
 }
@@ -178,8 +179,11 @@ pub struct Metadata {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    #[allow(dead_code)]
     pub container: Option<String>,
+    #[allow(dead_code)]
     pub video_codec: Option<String>,
+    #[allow(dead_code)]
     pub audio_codec: Option<String>,
     pub resolution: Option<String>,
 }
@@ -507,6 +511,24 @@ impl Media {
         self.set_property(c"mute", FORMAT_FLAG, c_int::from(muted))
     }
 
+    pub fn set_ab_loop_a(&self, position: Option<f64>) -> Result<()> {
+        self.set_ab_loop_point(c"ab-loop-a", position)
+    }
+
+    pub fn set_ab_loop_b(&self, position: Option<f64>) -> Result<()> {
+        self.set_ab_loop_point(c"ab-loop-b", position)
+    }
+
+    fn set_ab_loop_point(&self, property: &CStr, position: Option<f64>) -> Result<()> {
+        match position {
+            Some(seconds) => {
+                let value = CString::new(format!("{:.3}", seconds.max(0.0))).unwrap();
+                self.set_string(property, &value)
+            }
+            None => self.set_string(property, c"no"),
+        }
+    }
+
     pub fn set_speed(&self, speed: f64) -> Result<()> {
         self.set_property(c"speed", FORMAT_DOUBLE, speed)
     }
@@ -655,6 +677,7 @@ impl Media {
         self.set_string(c"sub-visibility", if show { c"yes" } else { c"no" })
     }
 
+    #[allow(dead_code)]
     pub fn select_audio(&self, id: i64) -> Result<()> {
         self.select_track(c"aid", id)
     }

@@ -134,8 +134,12 @@ impl Player {
             .flex()
             .items_center()
             .justify_center()
-            .px_4()
-            .bg(rgba(0x00000099))
+            .p_4()
+            .bg(rgba(0x000000ad))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|player, _, window, cx| player.close_links(window, cx)),
+            )
             .on_action(cx.listener(|player, _: &OpenLink, window, cx| {
                 player.close_links(window, cx);
             }))
@@ -154,24 +158,30 @@ impl Player {
             }))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(600.0))
+                    .w(px(500.0))
+                    .max_w_full()
                     .max_h_full()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded_lg()
+                    .gap_4()
+                    .p_6()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(SURFACE))
+                    .border_color(rgb(0x2f2f32))
+                    .bg(rgb(0x202022))
                     .text_color(rgb(TEXT))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("打开链接"))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("打开链接"),
+                            )
                             .child(
                                 icon_button("close-links", Icon::Close, "关闭 · Esc", true)
                                     .on_click(cx.listener(|player, _, window, cx| {
@@ -181,83 +191,119 @@ impl Player {
                     )
                     .child(
                         div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("请输入您要播放的资源链接地址，支持 HTTP、HTTPS、BT 磁力链、eD2k 链接"),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(input.clone())
                             .child(
                                 button("paste-link", ButtonState::Default)
+                                    .h(px(36.0))
+                                    .px_3()
                                     .child("粘贴")
                                     .on_click(cx.listener(|player, _, window, cx| {
                                         player.paste_link(true, window, cx)
                                     })),
-                            )
-                            .child(
-                                button(
-                                    "play-link",
-                                    if can_play {
-                                        ButtonState::Primary
-                                    } else {
-                                        ButtonState::Disabled
-                                    },
-                                )
-                                .child("播放")
-                                .when(can_play, |this| {
-                                    this.on_click(cx.listener(|player, _, window, cx| {
-                                        player.play_typed_link(window, cx)
-                                    }))
-                                }),
                             ),
                     )
                     .when(invalid, |this| {
                         this.child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(rgb(ACCENT))
                                 .child("请输入有效的 HTTP、HTTPS、BT v1 磁力或 eD2k 链接"),
                         )
                     })
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("粘贴列表"),
-                    )
-                    .child(
-                        div()
-                            .id("pasted-links")
-                            .min_h_0()
-                            .max_h(px(180.0))
-                            .overflow_y_scroll()
-                            .when(self.library.pasted_links.is_empty(), |this| {
-                                this.child(div().text_sm().text_color(rgb(MUTED)).child("暂无记录"))
-                            })
-                            .children(self.library.pasted_links.iter().enumerate().filter_map(
-                                |(index, text)| {
-                                    let source = Source::from_link(text)?;
-                                    let link = text.clone();
-                                    Some(
-                                        div()
-                                            .id(("pasted-link", index))
-                                            .px_2()
-                                            .py_2()
-                                            .rounded_md()
-                                            .text_sm()
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(rgb(0x323032)))
-                                            .child(div().truncate().child(text.clone()))
-                                            .on_click(cx.listener(move |player, _, window, cx| {
-                                                player.play_link(
-                                                    link.clone(),
-                                                    source.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .pt_1()
+                            .child(
+                                button("play-link", ButtonState::primary(can_play))
+                                    .h(px(36.0))
+                                    .px_6()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::Play
+                                            .element(if can_play { STAGE } else { MUTED })
+                                            .size(px(14.0)),
                                     )
-                                },
-                            )),
-                    ),
+                                    .child("播放")
+                                    .when(can_play, |this| {
+                                        this.on_click(cx.listener(|player, _, window, cx| {
+                                            player.play_typed_link(window, cx)
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                button("cancel-link", ButtonState::Default)
+                                    .h(px(36.0))
+                                    .px_6()
+                                    .child("取消")
+                                    .on_click(cx.listener(|player, _, window, cx| {
+                                        player.close_links(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!self.library.pasted_links.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(rgb(0x2c2c30))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("最近粘贴"),
+                                )
+                                .child(
+                                    div()
+                                        .id("pasted-links")
+                                        .min_h_0()
+                                        .max_h(px(140.0))
+                                        .overflow_y_scroll()
+                                        .children(self.library.pasted_links.iter().enumerate().filter_map(
+                                            |(index, text)| {
+                                                let source = Source::from_link(text)?;
+                                                let link = text.clone();
+                                                Some(
+                                                    div()
+                                                        .id(("pasted-link", index))
+                                                        .px_2p5()
+                                                        .py_2()
+                                                        .rounded_md()
+                                                        .text_sm()
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(rgb(0x2a2a2e)))
+                                                        .child(div().truncate().child(text.clone()))
+                                                        .on_click(cx.listener(
+                                                            move |player, _, window, cx| {
+                                                                player.play_link(
+                                                                    link.clone(),
+                                                                    source.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            },
+                                        )),
+                                ),
+                        )
+                    }),
             )
     }
 }

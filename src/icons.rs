@@ -16,7 +16,7 @@ macro_rules! icons {
                 let path = match self {
                     $(Self::$name => concat!("icons/", stringify!($name), ".svg")),+
                 };
-                svg().path(path).size(px(20.0)).flex_shrink_0().text_color(rgb(color))
+                svg().path(path).size(px(22.0)).flex_shrink_0().text_color(rgb(color))
             }
         }
 
@@ -25,7 +25,7 @@ macro_rules! icons {
                 let svg = match path {
                     $(concat!("icons/", stringify!($name), ".svg") => concat!(
                         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">"#,
-                        r#"<path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d=""#,
+                        r#"<path fill="none" stroke="black" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d=""#,
                         $path,
                         r#""/></svg>"#,
                     ),)+
@@ -47,6 +47,7 @@ macro_rules! icons {
 
 icons! {
     Folder => "M3 18V6a2 2 0 0 1 2-2h4l2 3h7a2 2 0 0 1 2 2v1 M3 18l3-8h16l-3 8a2 2 0 0 1-2 1H5a2 2 0 0 1-2-1Z",
+    FolderLocate => "M3 17V6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v2 M3 17a2 2 0 0 0 2 2h7 M14 20l6-6m0 0h-4m4 0v4",
     FolderPlay => "M3 17V6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M10.5 11.2 15 13.8l-4.5 2.6Z",
     Home => "M3 10l9-7 9 7v10H3zm6 10v-6h6v6",
     Eye => "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
@@ -85,8 +86,6 @@ icons! {
     Trash => "M4 6h16m-11 0V3h6v3M6 9l1 11h10l1-11m-8 1v7m4-7v7",
     Stop => "M6 6h12v12H6Z",
     Audio => "M9 17V5l11-2v12M9 17c0 1.4-1.6 2.5-3.5 2.5S2 18.4 2 17s1.6-2.5 3.5-2.5S9 15.6 9 17Zm11-2c0 1.4-1.6 2.5-3.5 2.5S13 16.4 13 15s1.6-2.5 3.5-2.5S20 13.6 20 15Z",
-    Chapters => "M6 3h13a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 5h7m-7 4h7m-7 4h5",
-    Info => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 8h.01M12 11v5",
     Camera => "M3 8a1 1 0 0 1 1-1h4l2-3h4l2 3h4a1 1 0 0 1 1 1v11H3Z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z",
     ExportAudio => "M8 14V5l8-2v7M8 14a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM16 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM17 14v7m-4-4 4 4 4-4",
     ExportVideo => "M11 17H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v7M8 8l4 2.5L8 13Zm9 6v7m-4-4 4 4 4-4",
@@ -94,4 +93,9 @@ icons! {
     Close => "m6 6 12 12m0-12L6 18",
     Pin => "M9 4h6m-5 0v6l-3 4v2h10v-2l-3-4V4m-2 12v5",
     PictureInPicture => "M3 6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M12 11h6v5h-6Z",
+    PlayInOrder => "M4 6h14l-3-3m3 3-3 3 M4 12h16 M4 18h10",
+    PlaySingle => "M4 12h12m0 0-4-4m4 4-4 4 M20 6v12",
+    RepeatAll => "M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3",
+    RepeatOne => "M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3 M11 10h1v4",
+    Shuffle => "M16 3h5v5 M4 20L21 3 M21 16v5h-5 M15 15l6 6 M4 4l5 5",
 }

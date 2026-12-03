@@ -10,11 +10,8 @@ enum Page {
     General,
     Playback,
     Subtitles,
-    Cache,
-    #[cfg(target_os = "windows")]
-    Associations,
     Shortcuts,
-    Other,
+    Cache,
 }
 
 impl Page {
@@ -23,11 +20,14 @@ impl Page {
             Self::General => "常规",
             Self::Playback => "播放与画面",
             Self::Subtitles => "字幕与音频",
-            Self::Cache => "缓存",
-            #[cfg(target_os = "windows")]
-            Self::Associations => "关联",
             Self::Shortcuts => "快捷键",
-            Self::Other => "其他",
+            Self::Cache => {
+                if cfg!(target_os = "windows") {
+                    "文件与缓存"
+                } else {
+                    "缓存"
+                }
+            }
         }
     }
 }
@@ -135,30 +135,89 @@ impl Player {
         cx.notify();
     }
 
+    fn reset_page_defaults(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Library::default();
+        match page {
+            Page::General => {
+                self.library.clear_history_on_exit = defaults.clear_history_on_exit;
+                self.library.close_to_tray = defaults.close_to_tray;
+                self.library.detect_clipboard_links = defaults.detect_clipboard_links;
+                self.library.incognito = defaults.incognito;
+            }
+            Page::Playback => {
+                self.library.seek_forward = defaults.seek_forward;
+                self.library.seek_backward = defaults.seek_backward;
+                self.library.remember_position = defaults.remember_position;
+                self.library.exact_seek = defaults.exact_seek;
+                self.library.pause_when_minimized = defaults.pause_when_minimized;
+                self.set_play_order(defaults.play_order, cx);
+                self.change_speed(defaults.speed, cx);
+                self.set_slide_seconds(slideshow::INTERVALS[1]);
+                self.set_aspect_ratio(defaults.aspect_ratio, window, cx);
+                self.leave_actual_size(window, cx);
+                self.library.snapshot_directory = None;
+                self.library.snapshot_format = defaults.snapshot_format;
+                self.library.snapshot_mode = defaults.snapshot_mode;
+            }
+            Page::Subtitles => {
+                let _ = self.control(cx, |media| {
+                    media.set_subtitle_language(&defaults.subtitle_language)?;
+                    media.set_number(c"sub-scale", 1.0)?;
+                    media.set_number(c"sub-pos", 100.0)?;
+                    media.set_number(c"sub-delay", 0.0)?;
+                    media.set_number(c"audio-delay", 0.0)
+                });
+                self.library.subtitle_language = defaults.subtitle_language;
+                self.smart.language = 0;
+                self.smart.output = Output::Original;
+                self.smart.translation = Translation::DeepSeek;
+            }
+            Page::Shortcuts => {
+                self.library.shortcuts.clear();
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.editing_shortcut = None;
+                    settings.shortcut_error = None;
+                }
+                shortcuts::bind(&self.library, cx);
+            }
+            Page::Cache => {
+                if self.library.cache_directory.is_some() {
+                    self.clear_bt_cache(window, cx);
+                }
+                self.library.cache_directory = None;
+                self.library.associated_extensions = defaults.associated_extensions;
+            }
+        }
+        self.save_library();
+        cx.notify();
+    }
+
     fn shortcut_settings(&self, settings: &Settings, cx: &Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_4()
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(GROUPS.into_iter().enumerate().map(|(index, title)| {
-                        button(
-                            ("shortcut-group", index),
-                            ButtonState::selected(index == settings.shortcut_group),
-                        )
-                        .child(title)
-                        .on_click(cx.listener(move |player, _, _, cx| {
-                            let settings = player.settings.as_mut().unwrap();
-                            settings.shortcut_group = index;
-                            settings.editing_shortcut = None;
-                            settings.shortcut_error = None;
-                            cx.notify();
-                        }))
-                    })),
+                section("快捷键分组").child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(GROUPS.into_iter().enumerate().map(|(index, title)| {
+                            settings_button(
+                                ("shortcut-group", index),
+                                ButtonState::selected(index == settings.shortcut_group),
+                            )
+                            .child(title)
+                            .on_click(cx.listener(move |player, _, _, cx| {
+                                let settings = player.settings.as_mut().unwrap();
+                                settings.shortcut_group = index;
+                                settings.editing_shortcut = None;
+                                settings.shortcut_error = None;
+                                cx.notify();
+                            }))
+                        })),
+                ),
             )
             .when_some(settings.shortcut_error.as_ref(), |this, error| {
                 this.child(
@@ -168,63 +227,47 @@ impl Player {
                         .child(error.clone()),
                 )
             })
-            .children(
-                SHORTCUTS
-                    .iter()
-                    .filter(|shortcut| shortcut.group == settings.shortcut_group)
-                    .map(|shortcut| {
-                        let id = shortcut.id;
-                        let editing = settings.editing_shortcut == Some(id);
-                        let key = shortcuts::label(shortcut.key(&self.library));
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .text_sm()
-                            .child(shortcut.label)
-                            .child(if shortcut.default == "escape" {
-                                div()
-                                    .px_3()
-                                    .text_color(rgb(MUTED))
-                                    .child(key)
-                                    .into_any_element()
-                            } else {
-                                button(id, ButtonState::selected(editing))
-                                    .min_w(px(96.0))
-                                    .child(if editing {
-                                        "按新快捷键 · Esc 取消".into()
-                                    } else {
-                                        key
-                                    })
-                                    .on_click(cx.listener(move |player, _, window, cx| {
-                                        let settings = player.settings.as_mut().unwrap();
-                                        settings.editing_shortcut = Some(id);
-                                        settings.shortcut_error = None;
-                                        settings.focus.focus(window);
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()
-                            })
-                    }),
-            )
             .child(
-                button(
-                    "reset-shortcuts",
-                    (!self.library.shortcuts.is_empty()).into(),
-                )
-                .child("恢复默认快捷键")
-                .when(!self.library.shortcuts.is_empty(), |this| {
-                    this.on_click(cx.listener(|player, _, _, cx| {
-                        player.library.shortcuts.clear();
-                        let settings = player.settings.as_mut().unwrap();
-                        settings.editing_shortcut = None;
-                        settings.shortcut_error = None;
-                        shortcuts::bind(&player.library, cx);
-                        player.save_library();
-                        cx.notify();
-                    }))
-                }),
+                section(GROUPS[settings.shortcut_group]).children(
+                    SHORTCUTS
+                        .iter()
+                        .filter(|shortcut| shortcut.group == settings.shortcut_group)
+                        .map(|shortcut| {
+                            let id = shortcut.id;
+                            let editing = settings.editing_shortcut == Some(id);
+                            let key = shortcuts::label(shortcut.key(&self.library));
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_sm()
+                                .child(shortcut.label)
+                                .child(if shortcut.default == "escape" {
+                                    div()
+                                        .px_3()
+                                        .text_color(rgb(MUTED))
+                                        .child(key)
+                                        .into_any_element()
+                                } else {
+                                    settings_button(id, ButtonState::selected(editing))
+                                        .min_w(px(108.0))
+                                        .child(if editing {
+                                            "按新快捷键 · Esc 取消".into()
+                                        } else {
+                                            key
+                                        })
+                                        .on_click(cx.listener(move |player, _, window, cx| {
+                                            let settings = player.settings.as_mut().unwrap();
+                                            settings.editing_shortcut = Some(id);
+                                            settings.shortcut_error = None;
+                                            settings.focus.focus(window);
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                })
+                        }),
+                ),
             )
             .when_some(self.library_error.as_ref(), |this, error| {
                 this.child(
@@ -246,11 +289,8 @@ impl Player {
             Page::General => self.general_settings(settings, cx),
             Page::Playback => self.playback_settings(cx),
             Page::Subtitles => self.subtitle_settings(cx),
-            Page::Cache => self.cache_settings(cx),
-            #[cfg(target_os = "windows")]
-            Page::Associations => self.association_settings(settings, cx),
             Page::Shortcuts => self.shortcut_settings(settings, cx),
-            Page::Other => self.snapshot_settings(cx),
+            Page::Cache => self.cache_settings(settings, cx),
         };
         div()
             .id("settings-overlay")
@@ -318,11 +358,8 @@ impl Player {
                                     Page::General,
                                     Page::Playback,
                                     Page::Subtitles,
-                                    Page::Cache,
-                                    #[cfg(target_os = "windows")]
-                                    Page::Associations,
                                     Page::Shortcuts,
-                                    Page::Other,
+                                    Page::Cache,
                                 ]
                                 .into_iter()
                                 .enumerate()
@@ -375,8 +412,28 @@ impl Player {
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .px_6()
-                                    .pb_5()
+                                    .pb_4()
                                     .child(content),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_6()
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(gpui::rgba(0xffffff10))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        settings_button("reset-page-defaults", ButtonState::Default)
+                                            .gap_1p5()
+                                            .child(Icon::Replay.element(TEXT).size(px(15.0)))
+                                            .child("恢复默认设置")
+                                            .on_click(cx.listener(move |player, _, window, cx| {
+                                                player.reset_page_defaults(page, window, cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -399,14 +456,14 @@ impl Player {
         }
     }
 
-    fn cache_settings(&self, cx: &Context<Self>) -> gpui::Div {
+    fn cache_settings(&self, settings: &Settings, cx: &Context<Self>) -> gpui::Div {
         let thumbnails = self.thumbnails.cached_bytes();
         let torrent = self
             .torrent
             .as_ref()
             .map_or(0, torrent::Worker::cached_bytes);
         let clearable = self.torrent.is_some();
-        div()
+        let list = div()
             .flex()
             .flex_col()
             .gap_5()
@@ -427,7 +484,7 @@ impl Player {
                             ),
                         )
                         .child(
-                            button("choose-cache-directory", ButtonState::Default)
+                            settings_button("choose-cache-directory", ButtonState::Default)
                                 .child("更换")
                                 .on_click(cx.listener(|player, _, window, cx| {
                                     player.choose_settings_directory(true, window, cx);
@@ -443,7 +500,7 @@ impl Player {
                         .gap_3()
                         .child(format!("{:.2} MB", thumbnails as f64 / 1_000_000.0))
                         .child(
-                            button("clear-thumbnail-cache", thumbnails.gt(&0).into())
+                            settings_button("clear-thumbnail-cache", thumbnails.gt(&0).into())
                                 .child("清除缩略图")
                                 .when(thumbnails > 0, |this| {
                                     this.on_click(cx.listener(|player, _, window, cx| {
@@ -462,7 +519,7 @@ impl Player {
                         .gap_3()
                         .child(format!("{:.2} MB", torrent as f64 / 1_000_000.0))
                         .child(
-                            button("clear-bt-cache", clearable.into())
+                            settings_button("clear-bt-cache", clearable.into())
                                 .child("停止 BT 播放并清除")
                                 .when(clearable, |this| {
                                     this.on_click(cx.listener(|player, _, window, cx| {
@@ -472,7 +529,12 @@ impl Player {
                                 }),
                         ),
                 ),
-            )
+            );
+        #[cfg(target_os = "windows")]
+        let list = list.child(self.association_settings(settings, cx));
+        #[cfg(not(target_os = "windows"))]
+        let _ = settings;
+        list
     }
 
     fn clear_bt_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -547,7 +609,7 @@ impl Player {
                         ),
                     ))
                     .child(
-                        button("choose-snapshot-directory", ButtonState::Default)
+                        settings_button("choose-snapshot-directory", ButtonState::Default)
                             .child("更换")
                             .on_click(cx.listener(|player, _, window, cx| {
                                 player.choose_settings_directory(false, window, cx);
@@ -580,19 +642,6 @@ impl Player {
                     player.save_library();
                 },
             ))
-            .child(
-                div().flex().child(
-                    button("reset-snapshot-settings", ButtonState::Default)
-                        .child("恢复默认")
-                        .on_click(cx.listener(|player, _, _, cx| {
-                            player.library.snapshot_directory = None;
-                            player.library.snapshot_format = SnapshotFormat::default();
-                            player.library.snapshot_mode = SnapshotMode::default();
-                            player.save_library();
-                            cx.notify();
-                        })),
-                ),
-            )
     }
 
     #[cfg(target_os = "windows")]
@@ -613,7 +662,7 @@ impl Player {
                         .into_iter()
                         .enumerate()
                         .map(|(index, label)| {
-                            button(("association-filter", index), ButtonState::Default)
+                            settings_button(("association-filter", index), ButtonState::Default)
                                 .child(label)
                                 .on_click(cx.listener(move |player, _, _, cx| {
                                     let formats = match index {
@@ -641,7 +690,7 @@ impl Player {
                                     .associated_extensions
                                     .iter()
                                     .any(|ext| ext == format);
-                                button(
+                                settings_button(
                                     SharedString::from(format!("association-{format}")),
                                     ButtonState::selected(selected),
                                 )
@@ -669,7 +718,7 @@ impl Player {
             )
             .child(
                 div().flex().child(
-                    button("manage-associations", ButtonState::Default)
+                    settings_button("manage-associations", ButtonState::Default)
                         .child("打开默认应用")
                         .on_click(cx.listener(|player, _, _, cx| {
                             match desktop::register_file_associations(
@@ -728,20 +777,34 @@ impl Player {
                 ),
             )
             .child(
-                section("退出时").child(
-                    option(
-                        "clear-history-on-exit",
-                        "清除本地播放记录",
-                        prefs.clear_history_on_exit,
-                        false,
+                section("播放记录")
+                    .child(
+                        option(
+                            "incognito-playback",
+                            "无痕播放（不记录播放历史）",
+                            prefs.incognito,
+                            false,
+                        )
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            player.library.incognito = !player.library.incognito;
+                            player.save_library();
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|player, _, _, cx| {
-                        player.library.clear_history_on_exit =
-                            !player.library.clear_history_on_exit;
-                        player.save_library();
-                        cx.notify();
-                    })),
-                ),
+                    .child(
+                        option(
+                            "clear-history-on-exit",
+                            "退出时清除本地播放记录",
+                            prefs.clear_history_on_exit,
+                            false,
+                        )
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            player.library.clear_history_on_exit =
+                                !player.library.clear_history_on_exit;
+                            player.save_library();
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 section("关闭时").child(
@@ -929,6 +992,7 @@ impl Player {
                         |player, _, window, cx| player.toggle_actual_size(window, cx),
                     )),
             )
+            .child(self.snapshot_settings(cx))
     }
 
     fn subtitle_settings(&self, cx: &Context<Self>) -> gpui::Div {
@@ -1043,12 +1107,40 @@ impl Player {
 }
 
 fn section(label: &'static str) -> gpui::Div {
-    div().flex().flex_col().gap_2().child(
-        div()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(label),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded_xl()
+        .border_1()
+        .border_color(gpui::rgba(0xffffff12))
+        .bg(gpui::rgba(0xffffff05))
+        .child(
+            div()
+                .pb_1p5()
+                .border_b_1()
+                .border_color(gpui::rgba(0xffffff0c))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT))
+                .child(label),
+        )
+}
+
+fn settings_button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::Div> {
+    let btn = button(id, state).h(px(32.0)).px_3().border_1();
+    match state {
+        ButtonState::Default => btn
+            .border_color(rgb(0x3a393c))
+            .bg(rgb(0x2a292c))
+            .hover(|style| style.bg(rgb(0x38373b)).border_color(rgb(0x4e4d52))),
+        ButtonState::Selected => btn.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)),
+        ButtonState::Disabled => btn
+            .border_color(gpui::rgba(0xffffff10))
+            .bg(gpui::rgba(0xffffff05)),
+        _ => btn.border_color(gpui::rgba(0x00000000)),
+    }
 }
 
 fn option(
@@ -1117,7 +1209,7 @@ fn choices<T: Copy + 'static>(
                     } else {
                         enabled.into()
                     };
-                    button((label, index), state).child(text.into()).when(
+                    settings_button((label, index), state).child(text.into()).when(
                         enabled && !is_selected,
                         |this| {
                             this.on_click(cx.listener(move |player, _, window, cx| {

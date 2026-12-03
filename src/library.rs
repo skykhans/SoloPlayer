@@ -1,9 +1,10 @@
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use percent_encoding::percent_decode_str;
@@ -211,6 +212,36 @@ impl Queue {
         self.items.len() - 1
     }
 
+    /// Appends multiple sources in O(n) time for file paths, returning each item's queue index.
+    pub fn add_batch(&mut self, sources: impl IntoIterator<Item = Source>) -> Vec<usize> {
+        let mut file_indices: HashMap<PathBuf, usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                Source::File(path) => Some((path.clone(), index)),
+                _ => None,
+            })
+            .collect();
+        let mut indices = Vec::new();
+        for source in sources {
+            match &source {
+                Source::File(path) => {
+                    if let Some(&index) = file_indices.get(path) {
+                        indices.push(index);
+                    } else {
+                        let index = self.items.len();
+                        file_indices.insert(path.clone(), index);
+                        self.items.push(source);
+                        indices.push(index);
+                    }
+                }
+                _ => indices.push(self.add(source)),
+            }
+        }
+        indices
+    }
+
     pub fn resolve_torrent(
         &mut self,
         input: &crate::torrent::Input,
@@ -258,6 +289,7 @@ impl Queue {
         }
     }
 
+    #[cfg(test)]
     pub fn move_item(&mut self, from: usize, to: usize) {
         if from == to {
             return;
@@ -293,6 +325,8 @@ pub struct HistoryEntry {
     pub source: Source,
     pub seconds: f64,
     pub duration: f64,
+    #[serde(default)]
+    pub played_at: u64,
 }
 
 fn history_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Source, D::Error> {
@@ -386,6 +420,7 @@ pub struct Library {
     pub close_to_tray: bool,
     pub detect_clipboard_links: bool,
     pub hide_recent: bool,
+    pub incognito: bool,
 }
 
 impl Default for Library {
@@ -419,6 +454,7 @@ impl Default for Library {
             close_to_tray: false,
             detect_clipboard_links: false,
             hide_recent: false,
+            incognito: false,
         }
     }
 }
@@ -477,13 +513,20 @@ impl Library {
     }
 
     pub fn record(&mut self, source: &Source, seconds: f64, duration: f64) {
+        if self.incognito {
+            return;
+        }
         self.remove_history(source);
+        let played_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
         self.history.insert(
             0,
             HistoryEntry {
                 source: source.clone(),
                 seconds,
                 duration,
+                played_at,
             },
         );
         self.history.truncate(200);
@@ -692,5 +735,15 @@ mod tests {
             library.album_photo(Path::new("album")),
             Some(Path::new("album/b.png"))
         );
+    }
+
+    #[test]
+    fn incognito_skips_recording_history() {
+        let mut library = Library {
+            incognito: true,
+            ..Library::default()
+        };
+        library.record(&Source::File("movie.mp4".into()), 42.0, 120.0);
+        assert!(library.history.is_empty());
     }
 }

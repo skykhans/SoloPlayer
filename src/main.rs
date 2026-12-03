@@ -22,7 +22,7 @@ use player::Player;
 #[cfg(target_os = "macos")]
 use player::{
     ActualSize, Fullscreen, Next, Open, OpenLink, PictureInPicture, Previous, RotateLeft,
-    RotateRight, ShowSidebar, ShowSubtitles, Snapshot, Stop, Toggle,
+    RotateRight, ShowSubtitles, Snapshot, Stop, Toggle,
 };
 
 #[cfg(target_os = "macos")]
@@ -72,10 +72,10 @@ fn main() {
                 Menu {
                     name: "文件".into(),
                     items: vec![
-                        MenuItem::action("打开文件…", Open),
-                        MenuItem::action("打开链接…", OpenLink),
+                        MenuItem::action("打开媒体…", Open),
                         MenuItem::action("打开图片…", OpenPhotos),
-                        MenuItem::action("提取当前音轨为 WAV…", ExtractAudio),
+                        MenuItem::action("打开链接…", OpenLink),
+                        MenuItem::action("提取音轨…", ExtractAudio),
                         MenuItem::action("导出视频为 MP4…", ExportVideo),
                     ],
                 },
@@ -95,7 +95,6 @@ fn main() {
                         MenuItem::action("向右旋转 90°", RotateRight),
                         MenuItem::action("恢复方向", ResetRotation),
                         MenuItem::action("字幕", ShowSubtitles),
-                        MenuItem::action("侧边栏", ShowSidebar),
                         MenuItem::action("全屏", Fullscreen),
                         MenuItem::action("切换窗口置顶", ToggleTopmost),
                         MenuItem::action("原始尺寸或适应窗口", ActualSize),

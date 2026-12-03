@@ -176,7 +176,7 @@ impl Render for MiniPlayer {
                     .absolute()
                     .inset_0()
                     .when_some(self.frame.clone(), |this, frame| {
-                        this.child(video_image(frame, aspect_ratio, false))
+                        this.child(video_image(frame, aspect_ratio, false, 1.0))
                     })
                     .when_some(caption.as_deref(), |this, text| {
                         this.child(smart_subtitles::caption(text, true))

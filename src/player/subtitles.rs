@@ -8,7 +8,7 @@ pub(super) enum SubtitlePage {
 }
 
 impl Player {
-    fn toggle_subtitle_visibility(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_subtitle_visibility(&mut self, cx: &mut Context<Self>) {
         let visible = !self.subtitle_visible;
         let Some(media) = &self.media else {
             return;

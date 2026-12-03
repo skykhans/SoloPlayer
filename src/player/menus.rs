@@ -188,10 +188,7 @@ impl Player {
     ) -> impl IntoElement + use<> {
         let button_width = menu.button_popup_width();
         let viewport = window.viewport_size();
-        let mut stage_width = viewport.width;
-        if self.sidebar_open {
-            stage_width -= px(SIDEBAR_WIDTH);
-        }
+        let stage_width = viewport.width;
         let width = button_width.unwrap_or_else(|| px(356.0).min(stage_width - px(32.0)));
         let stage_height = self.stage_bounds.get().size.height.min(viewport.height);
         let menu_element = self.render_playback_menu(menu, width, cx);
@@ -397,6 +394,8 @@ impl Player {
                             .on_click(cx.listener(|player, _, window, cx| {
                                 player.change_picture(cx, |picture| *picture = Picture::default());
                                 player.set_aspect_ratio(AspectRatio::Original, window, cx);
+                                player.set_picture_zoom(1.0, cx);
+                                player.set_window_scale(None, window, cx);
                             })),
                     ),
             )
@@ -421,6 +420,66 @@ impl Player {
             )
             .when(video, |this| {
                 this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            button(
+                                "window-scale-fit",
+                                ButtonState::selected(!self.actual_size),
+                            )
+                            .child("适应")
+                            .on_click(cx.listener(|player, _, window, cx| {
+                                player.set_window_scale(None, window, cx);
+                            })),
+                        )
+                        .children(
+                            [(0.5_f32, "50%"), (1.0, "100%"), (2.0, "200%")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (scale, label))| {
+                                    button(
+                                        ("window-scale", index),
+                                        ButtonState::selected(
+                                            self.actual_size && (scale - 1.0).abs() < f32::EPSILON,
+                                        ),
+                                    )
+                                    .child(label)
+                                    .on_click(cx.listener(
+                                        move |player, _, window, cx| {
+                                            player.set_window_scale(Some(scale), window, cx);
+                                        },
+                                    ))
+                                }),
+                        )
+                        .child(
+                            button("zoom-out", ButtonState::Default)
+                                .child("缩小")
+                                .on_click(cx.listener(|player, _, _, cx| {
+                                    player.set_picture_zoom(player.picture_zoom - 0.1, cx);
+                                })),
+                        )
+                        .child(
+                            button(
+                                "zoom-reset",
+                                ButtonState::selected((self.picture_zoom - 1.0).abs() > 0.001),
+                            )
+                            .child(format!("{:.0}%", self.picture_zoom * 100.0))
+                            .on_click(cx.listener(|player, _, _, cx| {
+                                player.set_picture_zoom(1.0, cx);
+                            })),
+                        )
+                        .child(
+                            button("zoom-in", ButtonState::Default)
+                                .child("放大")
+                                .on_click(cx.listener(|player, _, _, cx| {
+                                    player.set_picture_zoom(player.picture_zoom + 0.1, cx);
+                                })),
+                        ),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()

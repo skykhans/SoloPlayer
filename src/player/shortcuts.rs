@@ -31,26 +31,27 @@ const GLOBAL: &str = "!Settings";
 
 pub(super) const SHORTCUTS: &[Shortcut] = &[
     shortcut!(Toggle, "播放或暂停", 0, "space", PLAYBACK),
-    shortcut!(Stop, "停止", 0, "x", PLAYBACK),
+    shortcut!(Stop, "停止", 0, "ctrl-s", PLAYBACK),
     shortcut!(Back, "快退", 0, "left", PLAYBACK),
     shortcut!(Forward, "快进", 0, "right", PLAYBACK),
     shortcut!(BackThirty, "快退 30 秒", 0, "ctrl-left", PLAYBACK),
     shortcut!(ForwardThirty, "快进 30 秒", 0, "ctrl-right", PLAYBACK),
     shortcut!(StepBack, "后退一帧", 0, "a", PLAYBACK),
     shortcut!(StepForward, "前进一帧", 0, "d", PLAYBACK),
-    shortcut!(Previous, "上一项", 0, "pageup", PLAYBACK),
-    shortcut!(Next, "下一项", 0, "pagedown", PLAYBACK),
+    shortcut!(Previous, "上一项", 0, "up", PLAYBACK),
+    shortcut!(Next, "下一项", 0, "down", PLAYBACK),
     shortcut!(PreviousChapter, "上一章节", 0, "[", PLAYBACK),
     shortcut!(NextChapter, "下一章节", 0, "]", PLAYBACK),
-    shortcut!(VolumeUp, "增加音量", 1, "up", PLAYBACK),
-    shortcut!(VolumeDown, "减小音量", 1, "down", PLAYBACK),
+    shortcut!(VolumeUp, "增加音量", 1, "ctrl-up", PLAYBACK),
+    shortcut!(VolumeDown, "减小音量", 1, "ctrl-down", PLAYBACK),
     shortcut!(Mute, "静音", 1, "m", PLAYBACK),
-    shortcut!(Fullscreen, "全屏", 1, "f", PLAYBACK),
+    shortcut!(Fullscreen, "全屏", 1, "ctrl-enter", PLAYBACK),
+    shortcut!(ToggleEnhance, "画质增强", 1, "f9", PLAYBACK),
     shortcut!(LeaveFullscreen, "退出全屏或关闭面板", 1, "escape", PLAYBACK),
     shortcut!(RotateLeft, "向左旋转", 1, "shift-r", PLAYBACK),
     shortcut!(RotateRight, "向右旋转", 1, "r", PLAYBACK),
     shortcut!(ActualSize, "原始尺寸", 1, "z", PLAYBACK),
-    shortcut!(Open, "打开文件", 2, platform_key("cmd-o", "ctrl-o"), GLOBAL),
+    shortcut!(Open, "打开媒体", 2, platform_key("cmd-o", "ctrl-o"), GLOBAL),
     shortcut!(
         OpenLink,
         "打开链接",
@@ -58,16 +59,15 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
         platform_key("cmd-shift-o", "ctrl-shift-o"),
         GLOBAL
     ),
-    shortcut!(ShowSidebar, "播放列表", 2, "p", PLAYBACK),
     shortcut!(
         OpenSettings,
         "设置",
         3,
-        platform_key("cmd-,", "ctrl-,"),
+        platform_key("cmd-,", "f2"),
         GLOBAL
     ),
     shortcut!(ShowSubtitles, "字幕", 3, "s", PLAYBACK),
-    shortcut!(Snapshot, "截图", 3, "c", PLAYBACK),
+    shortcut!(Snapshot, "截图", 3, "f8", PLAYBACK),
     shortcut!(PictureInPicture, "画中画", 3, "i", PLAYBACK),
 ];
 
@@ -139,6 +139,7 @@ pub(super) fn label(key: &str) -> String {
     }
     parts.push(match stroke.key.as_str() {
         "space" => "空格".into(),
+        "enter" => "Enter".into(),
         "escape" => "Esc".into(),
         "left" => "←".into(),
         "right" => "→".into(),

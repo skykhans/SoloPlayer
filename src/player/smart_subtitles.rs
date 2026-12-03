@@ -119,11 +119,6 @@ impl Player {
         Ok(())
     }
 
-    pub(super) fn smart_audio_changed(&mut self) {
-        self.smart.invalidate();
-        self.smart.error = None;
-    }
-
     pub(super) fn smart_seek(&mut self) {
         if self.smart.live() {
             self.smart.invalidate();

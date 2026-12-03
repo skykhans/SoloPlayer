@@ -76,7 +76,7 @@ fn decode_previews(
     media.render_frame(width, height, true)?;
     while requests.recv().is_ok() {
         // Request only the most recent uncached position after mouse movement.
-        thread::sleep(Duration::from_millis(32));
+        thread::sleep(Duration::from_millis(16));
         let Some(state) = shared.upgrade() else {
             break;
         };
@@ -91,7 +91,7 @@ fn decode_previews(
             continue;
         };
         media.set_picture(time.picture)?;
-        if seek_frame(&mut media, time.seconds, active)?
+        if seek_frame(&mut media, time.seconds, false, active)?
             && let Some(frame) = media.render_frame(width, height, true)?
             && let Some(state) = shared.upgrade()
         {
@@ -117,16 +117,21 @@ pub fn file_thumbnail(engine: Arc<Mpv>, path: &Path) -> Result<Option<VideoFrame
     let playback = media.playback();
     if playback.seekable && !media.audio_only() && playback.duration > 0.0 {
         let seconds = (playback.duration * 0.1).min(15.0);
-        if !seek_frame(&mut media, seconds, || true)? {
+        if !seek_frame(&mut media, seconds, false, || true)? {
             return Ok(None);
         }
     }
     media.render_frame(width, height, true)
 }
 
-fn seek_frame(media: &mut Media, seconds: f64, active: impl Fn() -> bool) -> Result<bool, String> {
+fn seek_frame(
+    media: &mut Media,
+    seconds: f64,
+    exact: bool,
+    active: impl Fn() -> bool,
+) -> Result<bool, String> {
     let duration = media.playback().duration;
-    media.commit_seek(seconds.min((duration - 0.001).max(0.0)), true)?;
+    media.commit_seek(seconds.min((duration - 0.001).max(0.0)), exact)?;
     let mut result = None;
     wait_for_frame(media, active, |media| {
         result = media.take_seek_result();

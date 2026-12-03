@@ -10,7 +10,8 @@ use gpui::{
     Action, Bounds, Context, DevicePixels, DispatchPhase, ElementId, ExternalPaths, FocusHandle,
     FontWeight, FutureExt, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, SharedString, Size,
-    Window, actions, canvas, div, fill, http_client::Url, img, point, prelude::*, px, rgb, size,
+    UniformListScrollHandle, Window, actions, canvas, div, fill, http_client::Url, img, point,
+    prelude::*, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use tokio::sync::Notify;
@@ -18,12 +19,13 @@ use tokio::sync::Notify;
 use crate::{
     ed2k,
     icons::Icon,
-    library::{AspectRatio, Library, PlayOrder, Queue, Source, is_photo, media_files},
+    library::{AspectRatio, Library, PlayOrder, Queue, Source, is_audio_video, is_photo, media_files},
     media::{Chapter, Media, Metadata, Mpv, Picture, Playback, Track, VideoFrame},
     preview::{PreviewDecoder, PreviewTime},
     torrent,
 };
 
+mod context_menu;
 mod desktop;
 mod export;
 mod links;
@@ -39,9 +41,10 @@ mod subtitles;
 mod tools;
 mod torrent_picker;
 mod video_export;
+use context_menu::{ContextMenu, MediaInfoModal};
 use export::ExportState;
 use settings::Settings;
-use sidebar::{HomePage, Page, Thumbnails};
+use sidebar::{HomePage, Thumbnails};
 use slideshow::Slide;
 use subtitles::SubtitlePage;
 use video_export::VideoExportWindow;
@@ -65,11 +68,11 @@ actions!(
         Mute,
         Fullscreen,
         LeaveFullscreen,
+        ToggleEnhance,
         RotateLeft,
         RotateRight,
         ResetRotation,
         ShowSubtitles,
-        ShowSidebar,
         Previous,
         Next,
         Stop,
@@ -77,7 +80,11 @@ actions!(
         Snapshot,
         ExtractAudio,
         ExportVideo,
+        TrimVideo,
         ExportGif,
+        SetAbLoopA,
+        SetAbLoopB,
+        ClearAbLoop,
         PictureInPicture,
         ActualSize,
         NextChapter,
@@ -97,7 +104,6 @@ const PREVIEW_WIDTH: f32 = 192.0;
 const TOOLBAR_HEIGHT: f32 = 50.0;
 const WINDOW_BUTTON_SIZE: f32 = 32.0;
 const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_BUTTON_SIZE * 4.0 + 12.0 + 24.0;
-const SIDEBAR_WIDTH: f32 = 270.0;
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 540.0;
 pub(crate) const MIN_WINDOW_HEIGHT: f32 = 360.0;
 
@@ -166,7 +172,7 @@ pub struct Player {
     online_subtitles: online_subtitles::Search,
     smart: smart_subtitles::SmartSubtitles,
     queue: Queue,
-    sidebar_open: bool,
+    queue_scroll: UniformListScrollHandle,
     thumbnails: Thumbnails,
     #[cfg(target_os = "macos")]
     pointer_inside: bool,
@@ -176,7 +182,6 @@ pub struct Player {
     links: Option<gpui::Entity<links::LinkInput>>,
     last_clipboard_link: Option<String>,
     clipboard_checked_at: Instant,
-    page: Page,
     home_page: HomePage,
     home_rail_collapsed: bool,
     home_menu_open: bool,
@@ -191,6 +196,8 @@ pub struct Player {
     audio_tracks: Vec<Track>,
     export_state: Option<ExportState>,
     settings: Option<Settings>,
+    context_menu: Option<ContextMenu>,
+    media_info: Option<MediaInfoModal>,
     #[cfg(target_os = "windows")]
     tray: Option<desktop::Tray>,
     video_export: Option<gpui::WindowHandle<VideoExportWindow>>,
@@ -201,6 +208,9 @@ pub struct Player {
     topmost: bool,
     notice: Option<String>,
     snapshot_notice: Option<(String, Instant)>,
+    ab_loop_a: Option<f64>,
+    ab_loop_b: Option<f64>,
+    picture_zoom: f32,
     main_window: gpui::AnyWindowHandle,
     mini: Option<gpui::WindowHandle<mini::MiniPlayer>>,
     actual_size: bool,
@@ -283,7 +293,7 @@ impl Player {
                 order: library.play_order,
                 ..Queue::default()
             },
-            sidebar_open: false,
+            queue_scroll: UniformListScrollHandle::new(),
             thumbnails: Thumbnails::default(),
             #[cfg(target_os = "macos")]
             pointer_inside: false,
@@ -293,7 +303,6 @@ impl Player {
             links: None,
             last_clipboard_link: None,
             clipboard_checked_at: Instant::now(),
-            page: Page::Queue,
             home_page: HomePage::Overview,
             home_rail_collapsed: false,
             home_menu_open: false,
@@ -308,6 +317,8 @@ impl Player {
             audio_tracks: Vec::new(),
             export_state: None,
             settings: None,
+            context_menu: None,
+            media_info: None,
             #[cfg(target_os = "windows")]
             tray: None,
             video_export: None,
@@ -318,6 +329,9 @@ impl Player {
             topmost: false,
             notice: None,
             snapshot_notice: None,
+            ab_loop_a: None,
+            ab_loop_b: None,
+            picture_zoom: 1.0,
             main_window: window.window_handle(),
             mini: None,
             actual_size: false,
@@ -491,58 +505,123 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if paths.is_empty() {
+            return;
+        }
         if paths.iter().all(|path| is_photo(path) && path.is_file()) {
             paths.sort();
         }
         self.save_library();
-        let mut first = None;
-        for path in paths {
-            let mut album_photo = None;
-            let files = if path.is_dir() {
-                match media_files(&path, false) {
-                    Ok(files) if !files.is_empty() => {
-                        if files.iter().all(|file| is_photo(file)) {
-                            album_photo = std::path::absolute(&path).ok().and_then(|folder| {
-                                self.library.album_photo(&folder).map(ToOwned::to_owned)
-                            });
-                        }
-                        files
-                    }
-                    Ok(_) => {
-                        self.error = Some(format!("文件夹中没有媒体 · {}", path.display()));
-                        continue;
-                    }
-                    Err(error) => {
-                        self.error = Some(format!("无法读取文件夹 · {error}"));
-                        continue;
-                    }
-                }
-            } else {
-                vec![path]
-            };
-            let mut folder_first = None;
-            let mut folder_resume = None;
-            for path in files {
+
+        let needs_background = paths.len() > 64 || paths.iter().any(|path| path.is_dir());
+        if !needs_background {
+            let mut sources = Vec::with_capacity(paths.len());
+            for path in paths {
                 match std::path::absolute(&path) {
-                    Ok(path) => {
-                        let is_album_photo = album_photo.as_ref() == Some(&path);
-                        let index = self.queue.add(Source::from_path(path));
-                        folder_first.get_or_insert(index);
-                        if is_album_photo {
-                            folder_resume = Some(index);
-                        }
-                    }
+                    Ok(path) => sources.push(Source::from_path(path)),
                     Err(error) => self.error = Some(error.to_string()),
                 }
             }
-            first = first.or(folder_resume.or(folder_first));
+            let indices = self.queue.add_batch(sources);
+            if let Some(&index) = indices.first()
+                && play_now
+            {
+                self.play_item(index, true, window, cx);
+            }
+            cx.notify();
+            return;
         }
-        if let Some(index) = first
-            && (play_now || !self.has_source() && self.queue.current.is_none())
-        {
-            self.play_item(index, true, window, cx);
-        }
-        cx.notify();
+
+        let album_candidates: Vec<(PathBuf, Option<PathBuf>)> = paths
+            .iter()
+            .filter(|path| path.is_dir())
+            .filter_map(|path| {
+                let abs = std::path::absolute(path).ok()?;
+                let resume = self.library.album_photo(&abs).map(ToOwned::to_owned);
+                Some((abs, resume))
+            })
+            .collect();
+
+        cx.spawn_in(window, async move |view, cx| {
+            let (sources, resume_path, first_error) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut sources = Vec::new();
+                    let mut resume_path = None;
+                    let mut first_error = None;
+                    for path in paths {
+                        let mut album_photo = None;
+                        let files = if path.is_dir() {
+                            match media_files(&path, false) {
+                                Ok(files) if !files.is_empty() => {
+                                    if files.iter().all(|file| is_photo(file))
+                                        && let Ok(abs) = std::path::absolute(&path)
+                                    {
+                                        album_photo = album_candidates
+                                            .iter()
+                                            .find(|(dir, _)| *dir == abs)
+                                            .and_then(|(_, photo)| photo.clone());
+                                    }
+                                    files
+                                }
+                                Ok(_) => {
+                                    first_error.get_or_insert_with(|| {
+                                        format!("文件夹中没有媒体 · {}", path.display())
+                                    });
+                                    continue;
+                                }
+                                Err(error) => {
+                                    first_error.get_or_insert_with(|| {
+                                        format!("无法读取文件夹 · {error}")
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else {
+                            vec![path]
+                        };
+                        for file in files {
+                            match std::path::absolute(&file) {
+                                Ok(abs) => {
+                                    if resume_path.is_none() && album_photo.as_ref() == Some(&abs) {
+                                        resume_path = Some(abs.clone());
+                                    }
+                                    sources.push(Source::from_path(abs));
+                                }
+                                Err(error) => {
+                                    first_error.get_or_insert_with(|| error.to_string());
+                                }
+                            }
+                        }
+                    }
+                    (sources, resume_path, first_error)
+                })
+                .await;
+
+            let _ = view.update_in(cx, |player, window, cx| {
+                if let Some(error) = first_error {
+                    player.error = Some(error);
+                }
+                let indices = player.queue.add_batch(sources);
+                let target_index = resume_path
+                    .and_then(|path| {
+                        let target = Source::from_path(path);
+                        player
+                            .queue
+                            .items
+                            .iter()
+                            .position(|item| item.same_media(&target))
+                    })
+                    .or_else(|| indices.first().copied());
+                if let Some(index) = target_index
+                    && play_now
+                {
+                    player.play_item(index, true, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn play_item(
@@ -681,6 +760,9 @@ impl Player {
         self.stage_click = None;
         self.notice = None;
         self.snapshot_notice = None;
+        self.ab_loop_a = None;
+        self.ab_loop_b = None;
+        self.picture_zoom = 1.0;
         self.leave_actual_size(window, cx);
         self.redraw = false;
         self.subtitle_status = SubtitleStatus::Idle;
@@ -811,6 +893,58 @@ impl Player {
         }
         let generation = self.media_generation;
         let folder = kind == Picker::Folder;
+        #[cfg(target_os = "windows")]
+        if !folder {
+            let owner = desktop::window_hwnd(window);
+            let multiple = matches!(kind, Picker::Open | Picker::Append | Picker::Photos);
+            let (title, filter_name, pattern) = match kind {
+                Picker::Open | Picker::Append => {
+                    let pattern = crate::library::VIDEO_EXTENSIONS
+                        .iter()
+                        .chain(crate::library::AUDIO_EXTENSIONS)
+                        .map(|ext| format!("*.{ext}"))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    (
+                        if kind == Picker::Open {
+                            "打开媒体"
+                        } else {
+                            "加入播放列表"
+                        },
+                        "音视频媒体",
+                        pattern,
+                    )
+                }
+                Picker::Photos => (
+                    "打开图片",
+                    "图片文件",
+                    "*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.tif;*.tiff".to_owned(),
+                ),
+                Picker::Subtitle => (
+                    "打开字幕",
+                    "字幕文件",
+                    "*.srt;*.ass;*.ssa;*.vtt;*.sub".to_owned(),
+                ),
+                Picker::Folder => unreachable!(),
+            };
+            self.dialog_open += 1;
+            cx.spawn_in(window, async move |view, cx| {
+                let selected = cx
+                    .background_executor()
+                    .spawn(async move {
+                        desktop::pick_filtered_files(owner, title, filter_name, &pattern, multiple)
+                    })
+                    .await;
+                let _ = view.update_in(cx, |player, window, cx| {
+                    player.dialog_open = player.dialog_open.saturating_sub(1);
+                    if let Ok(Some(paths)) = selected {
+                        player.handle_picked_paths(kind, generation, paths, window, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: !folder,
             directories: folder,
@@ -832,31 +966,50 @@ impl Player {
             let _ = view.update_in(cx, |player, window, cx| {
                 player.dialog_open = player.dialog_open.saturating_sub(1);
                 if let Ok(Ok(Some(paths))) = selected {
-                    if kind == Picker::Photos {
-                        let images: Vec<_> =
-                            paths.into_iter().filter(|path| is_photo(path)).collect();
-                        if images.is_empty() {
-                            player.error = Some("所选文件中没有受支持的图片".into());
-                            cx.notify();
-                        } else {
-                            player.add_paths(images, true, window, cx);
-                        }
-                    } else if kind != Picker::Subtitle {
-                        player.add_paths(paths, kind == Picker::Open, window, cx);
-                    } else if player.media_generation == generation
-                        && let Some(path) = paths.first()
-                    {
-                        match path.to_str() {
-                            Some(location) => player.add_subtitle(location, "", cx),
-                            None => {
-                                player.subtitle_failed("字幕文件路径无法转换为 UTF-8".into(), cx)
-                            }
-                        }
-                    }
+                    player.handle_picked_paths(kind, generation, paths, window, cx);
                 }
             });
         })
         .detach();
+    }
+
+    fn handle_picked_paths(
+        &mut self,
+        kind: Picker,
+        generation: u64,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if kind == Picker::Photos {
+            let images: Vec<_> = paths.into_iter().filter(|path| is_photo(path)).collect();
+            if images.is_empty() {
+                self.error = Some("所选文件中没有受支持的图片".into());
+                cx.notify();
+            } else {
+                self.add_paths(images, true, window, cx);
+            }
+        } else if kind == Picker::Open {
+            let media: Vec<_> = paths
+                .into_iter()
+                .filter(|path| is_audio_video(path))
+                .collect();
+            if media.is_empty() {
+                self.error = Some("所选文件中没有受支持的音视频媒体".into());
+                cx.notify();
+            } else {
+                self.add_paths(media, true, window, cx);
+            }
+        } else if kind != Picker::Subtitle {
+            self.add_paths(paths, false, window, cx);
+        } else if self.media_generation == generation
+            && let Some(path) = paths.first()
+        {
+            match path.to_str() {
+                Some(location) => self.add_subtitle(location, "", cx),
+                None => self.subtitle_failed("字幕文件路径无法转换为 UTF-8".into(), cx),
+            }
+        }
     }
 
     fn paste_subtitle(&mut self, cx: &mut Context<Self>) {
@@ -974,6 +1127,8 @@ impl Player {
             .is_some_and(|until| Instant::now() >= until)
             && !(self.playback.ready && (self.playback.paused || self.playback.ended))
             && self.drag.is_none()
+            && self.context_menu.is_none()
+            && self.playback_menu.is_none()
         {
             self.fullscreen_controls_until = None;
             cx.notify();
@@ -994,10 +1149,7 @@ impl Player {
         if self.last_save.elapsed() >= Duration::from_secs(5) {
             let had_error = self.library_error.is_some();
             self.save_library();
-            if had_error
-                || self.library_error.is_some()
-                || self.sidebar_open && self.page == Page::History
-            {
+            if had_error || self.library_error.is_some() {
                 cx.notify();
             }
         }
@@ -1253,6 +1405,72 @@ impl Player {
         }
     }
 
+    pub(super) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.snapshot_notice = Some((message.into(), Instant::now() + Duration::from_secs(3)));
+        cx.notify();
+    }
+
+    pub(super) fn set_ab_loop_a(&mut self, cx: &mut Context<Self>) {
+        if !self.playback.ready || self.slide.is_some() {
+            return;
+        }
+        let position = self.timeline_position().max(0.0);
+        if self.control(cx, |media| media.set_ab_loop_a(Some(position))) {
+            self.ab_loop_a = Some(position);
+            if self.ab_loop_b.is_some_and(|b| b <= position)
+                && self.control(cx, |media| media.set_ab_loop_b(None))
+            {
+                self.ab_loop_b = None;
+            }
+            self.show_toast(format!("已设 A 点 · {}", clock(position)), cx);
+        }
+    }
+
+    pub(super) fn set_ab_loop_b(&mut self, cx: &mut Context<Self>) {
+        if !self.playback.ready || self.slide.is_some() {
+            return;
+        }
+        let position = self.timeline_position().max(0.0);
+        if let Some(a) = self.ab_loop_a
+            && position <= a
+        {
+            self.show_toast("B 点须晚于 A 点", cx);
+            return;
+        }
+        if self.control(cx, |media| media.set_ab_loop_b(Some(position))) {
+            self.ab_loop_b = Some(position);
+            if let Some(a) = self.ab_loop_a {
+                self.show_toast(
+                    format!("AB 区间重复 · {} – {}", clock(a), clock(position)),
+                    cx,
+                );
+            } else {
+                self.show_toast(format!("已设 B 点 · {}", clock(position)), cx);
+            }
+        }
+    }
+
+    pub(super) fn clear_ab_loop(&mut self, cx: &mut Context<Self>) {
+        if self.ab_loop_a.is_none() && self.ab_loop_b.is_none() {
+            return;
+        }
+        let ok_a = self.control(cx, |media| media.set_ab_loop_a(None));
+        let ok_b = self.control(cx, |media| media.set_ab_loop_b(None));
+        if ok_a && ok_b {
+            self.ab_loop_a = None;
+            self.ab_loop_b = None;
+            self.show_toast("已取消 AB 重复", cx);
+        }
+    }
+
+    pub(super) fn set_picture_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = (zoom * 100.0).round().clamp(50.0, 200.0) / 100.0;
+        if (self.picture_zoom - zoom).abs() > 0.001 {
+            self.picture_zoom = zoom;
+            self.show_toast(format!("画面缩放 {:.0}%", zoom * 100.0), cx);
+        }
+    }
+
     fn change_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
         if self.library.speed != speed && self.control(cx, |media| media.set_speed(speed)) {
             self.library.speed = speed;
@@ -1313,9 +1531,8 @@ impl Player {
     }
 
     fn scrub_frame(&self) -> Option<&Arc<RenderImage>> {
-        (self.drag == Some(Slider::Progress))
-            .then(|| self.thumbnail.as_ref().map(|(_, frame)| frame))
-            .flatten()
+        // Keep the main stage crisp; the 320x180 preview stays in the timeline popup.
+        None
     }
 
     fn slide(&mut self, slider: Slider, value: f64, cx: &mut Context<Self>) {
@@ -1373,6 +1590,29 @@ impl Player {
             }
         };
         let interactive = enabled && (slider != Slider::Volume || !self.muted);
+        let chapter_fractions: Vec<f32> = if slider == Slider::Progress && enabled {
+            self.chapters
+                .iter()
+                .filter_map(|chapter| {
+                    let frac = (chapter.seconds / duration) as f32;
+                    (0.005..0.995).contains(&frac).then_some(frac)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ab_a = if slider == Slider::Progress && enabled {
+            self.ab_loop_a
+                .map(|t| (t / duration).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        };
+        let ab_b = if slider == Slider::Progress && enabled {
+            self.ab_loop_b
+                .map(|t| (t / duration).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        };
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measured = bounds.clone();
         let motion_bounds = bounds.clone();
@@ -1447,10 +1687,50 @@ impl Player {
                         rail.corner_radii = px(2.0).into();
                         window.paint_quad(rail);
                         if enabled {
+                            if !vertical
+                                && let (Some(a), Some(b)) = (ab_a, ab_b)
+                                && b > a
+                            {
+                                let start = length * a;
+                                let span = length * (b - a);
+                                let mut segment = fill(
+                                    Bounds::new(
+                                        point(bounds.left() + start, center.y - px(2.0)),
+                                        size(span, px(4.0)),
+                                    ),
+                                    rgb(0x6c4c28),
+                                );
+                                segment.corner_radii = px(2.0).into();
+                                window.paint_quad(segment);
+                            }
                             if filled > px(0.0) {
                                 let mut fill = fill(rail_bounds(filled), rgb(ACCENT));
                                 fill.corner_radii = px(2.0).into();
                                 window.paint_quad(fill);
+                            }
+                            if !vertical {
+                                for &frac in &chapter_fractions {
+                                    let x = bounds.left() + length * frac;
+                                    window.paint_quad(fill(
+                                        Bounds::centered_at(
+                                            point(x, center.y),
+                                            size(px(2.0), px(6.0)),
+                                        ),
+                                        rgb(0x8e8c89),
+                                    ));
+                                }
+                                for marker in [ab_a, ab_b].into_iter().flatten() {
+                                    let x = bounds.left() + length * marker;
+                                    let mut quad = fill(
+                                        Bounds::centered_at(
+                                            point(x, center.y),
+                                            size(px(3.0), px(10.0)),
+                                        ),
+                                        rgb(TEXT),
+                                    );
+                                    quad.corner_radii = px(1.5).into();
+                                    window.paint_quad(quad);
+                                }
                             }
                             let thumb_center = if vertical {
                                 point(center.x, bounds.bottom() - filled)
@@ -1550,9 +1830,22 @@ impl Player {
                         .child(
                             div()
                                 .py_1()
+                                .px_2()
+                                .truncate()
                                 .text_center()
                                 .text_color(rgb(TEXT))
-                                .child(clock(seconds)),
+                                .child({
+                                    let chapter = self
+                                        .chapters
+                                        .iter()
+                                        .rfind(|chapter| chapter.seconds <= seconds + 0.1);
+                                    match chapter {
+                                        Some(chapter) => {
+                                            format!("{} · {}", clock(seconds), chapter.title)
+                                        }
+                                        None => clock(seconds),
+                                    }
+                                }),
                         ),
                 )
             })
@@ -1654,9 +1947,27 @@ impl Player {
             .gap_1()
             .when(photo, |this| this.children(self.rotation_buttons()))
             .when(!photo, |this| {
-                this.child(menu_button(menus::PlaybackMenu::Speed, cx))
-                    .child(menu_button(menus::PlaybackMenu::Picture, cx))
-                    .child(menu_button(menus::PlaybackMenu::Subtitles, cx))
+                let (order_icon, order_label, next_order) = match self.queue.order {
+                    PlayOrder::InOrder => (Icon::PlayInOrder, "顺序播放", PlayOrder::RepeatAll),
+                    PlayOrder::RepeatAll => (Icon::RepeatAll, "列表循环", PlayOrder::RepeatOne),
+                    PlayOrder::RepeatOne => (Icon::RepeatOne, "单一循环", PlayOrder::Shuffle),
+                    PlayOrder::Shuffle => (Icon::Shuffle, "随机播放", PlayOrder::Single),
+                    PlayOrder::Single => (Icon::PlaySingle, "播完当前停止", PlayOrder::InOrder),
+                };
+                this.child(
+                    icon_button(
+                        "play-order",
+                        order_icon,
+                        order_label,
+                        ButtonState::Transparent,
+                    )
+                    .on_click(cx.listener(move |player, _, _, cx| {
+                        player.set_play_order(next_order, cx);
+                    })),
+                )
+                .child(menu_button(menus::PlaybackMenu::Speed, cx))
+                .child(menu_button(menus::PlaybackMenu::Picture, cx))
+                .child(menu_button(menus::PlaybackMenu::Subtitles, cx))
             })
             .child(menu_button(menus::PlaybackMenu::Queue, cx))
             .when(!photo, |this| {
@@ -1736,14 +2047,13 @@ impl Render for Player {
         let pointer_inside = window.is_window_hovered();
         #[cfg(target_os = "macos")]
         let pointer_inside = self.pointer_inside;
-        let window_controls_visible = pointer_inside && !fullscreen;
+        let window_controls_visible = !fullscreen && (pointer_inside || !self.has_source());
         let stage_hovered =
             pointer_inside && self.stage_bounds.get().contains(&window.mouse_position());
         let toolbar_visible = self.has_source()
             && (self.drag.is_some()
                 || self.playback_menu.is_some()
                 || stage_hovered && (!fullscreen || self.fullscreen_controls_until.is_some()));
-        let sidebar_toggle_visible = pointer_inside && (!fullscreen || toolbar_visible);
         if !stage_hovered {
             self.fullscreen_controls_until = None;
         }
@@ -1829,6 +2139,7 @@ impl Render for Player {
                     self.library.aspect_ratio
                 },
                 self.actual_size && preview.is_none(),
+                self.picture_zoom,
             );
             stage.child(image)
         } else if self.error.is_none() && !self.has_source() {
@@ -1878,10 +2189,28 @@ impl Render for Player {
                 )
                 .when(self.error.is_some(), |this| {
                     this.child(
-                        button("open-other-file", ButtonState::Primary)
-                            .px_4()
-                            .child("打开其他文件")
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(Open), cx)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                button("open-other-file", ButtonState::Primary)
+                                    .px_4()
+                                    .child("打开其他媒体")
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(Open), cx)
+                                    }),
+                            )
+                            .child(
+                                button("error-back-home", ButtonState::Default)
+                                    .px_4()
+                                    .child("返回首页")
+                                    .on_click(cx.listener(|player, _, window, cx| {
+                                        player.reset_media(window, cx);
+                                        player.error = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 })
         };
@@ -1905,6 +2234,44 @@ impl Render for Player {
                                 }
                             }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|player, event: &MouseDownEvent, window, cx| {
+                                player.open_context_menu(event.position, window, cx);
+                            }),
+                        )
+                        .on_scroll_wheel(cx.listener(
+                            |player, event: &gpui::ScrollWheelEvent, _, cx| {
+                                if player.playback.ready
+                                    && player.context_menu.is_none()
+                                    && player.playback_menu.is_none()
+                                {
+                                    let dy = f32::from(event.delta.pixel_delta(px(1.0)).y);
+                                    if dy != 0.0 {
+                                        if event.modifiers.control {
+                                            player.set_picture_zoom(
+                                                player.picture_zoom + dy.signum() * 0.1,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        } else if player.slide.is_none() {
+                                            if player.muted {
+                                                player.mute(cx);
+                                            }
+                                            player.change_volume(
+                                                player.volume + f64::from(dy.signum()) * 5.0,
+                                                cx,
+                                            );
+                                            player.show_toast(
+                                                format!("音量 {:.0}%", player.displayed_volume()),
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                }
+                            },
+                        ))
                         .on_click(cx.listener(|player, click: &gpui::ClickEvent, window, cx| {
                             if player.close_playback_menu(window) {
                                 cx.notify();
@@ -1977,29 +2344,91 @@ impl Render for Player {
                         .inset_0()
                         .flex()
                         .flex_col()
-                        .child(
+                        .child({
+                            let can_prev = self.queue.current.is_some_and(|index| index > 0)
+                                || self.queue.order.wraps() && !self.queue.items.is_empty();
+                            let can_next = self.queue.current.is_none_or(|index| {
+                                index + 1 < self.queue.items.len() || self.queue.order.wraps()
+                            }) && !self.queue.items.is_empty();
+                            fn nav_arrow(
+                                id: &'static str,
+                                icon: Icon,
+                                label: &'static str,
+                                action: impl Action,
+                                enabled: bool,
+                            ) -> gpui::Div {
+                                div()
+                                    .p_1()
+                                    .rounded_full()
+                                    .bg(gpui::rgba(0x141416b0))
+                                    .occlude()
+                                    .child(
+                                        icon_button_with_size(
+                                            id,
+                                            icon,
+                                            label,
+                                            enabled,
+                                            px(24.0),
+                                        )
+                                        .size(px(40.0))
+                                        .rounded_full()
+                                        .when(enabled, |this| {
+                                            this.on_click(move |_, window, cx| {
+                                                window.dispatch_action(action.boxed_clone(), cx)
+                                            })
+                                        }),
+                                    )
+                            }
                             div()
                                 .flex()
                                 .flex_1()
                                 .min_h_0()
                                 .items_center()
-                                .pl_3()
+                                .justify_between()
+                                .px_3()
                                 .when(compact_tools && !fullscreen, |this| {
                                     this.pt(px(TOOLBAR_HEIGHT))
                                 })
-                                .when(
-                                    toolbar_visible
-                                        && self.frame.is_some()
-                                        && self.playback.video
-                                        && !self.album_art,
-                                    |this| {
-                                        this.child(
-                                            self.playback_tools(export_available, compact_tools)
-                                                .max_h_full(),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(
+                                            toolbar_visible
+                                                && self.frame.is_some()
+                                                && self.playback.video
+                                                && !self.album_art,
+                                            |this| {
+                                                this.child(
+                                                    self.playback_tools(
+                                                        export_available,
+                                                        compact_tools,
+                                                    )
+                                                    .max_h_full(),
+                                                )
+                                            },
                                         )
-                                    },
-                                ),
-                        )
+                                        .when(toolbar_visible && self.slide.is_some(), |this| {
+                                            this.child(nav_arrow(
+                                                "slide-prev-arrow",
+                                                Icon::Left,
+                                                "上一张",
+                                                Previous,
+                                                can_prev,
+                                            ))
+                                        }),
+                                )
+                                .when(toolbar_visible && self.slide.is_some(), |this| {
+                                    this.child(nav_arrow(
+                                        "slide-next-arrow",
+                                        Icon::Right,
+                                        "下一张",
+                                        Next,
+                                        can_next,
+                                    ))
+                                })
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -2014,33 +2443,6 @@ impl Render for Player {
                                 .when(toolbar_visible, |this| {
                                     this.child(self.controls(fullscreen, window, cx).occlude())
                                 }),
-                        ),
-                )
-            })
-            .when(sidebar_toggle_visible, |this| {
-                let (icon, label) = if self.sidebar_open {
-                    (Icon::Right, "收起侧边栏")
-                } else {
-                    (Icon::Left, "展开侧边栏")
-                };
-                this.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right_0()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .child(
-                            action_button("side-panel", icon, label, ShowSidebar, true)
-                                .w(px(24.0))
-                                .h(px(56.0))
-                                .px_0()
-                                .rounded_none()
-                                .rounded_l_md()
-                                .bg(rgb(SURFACE))
-                                .occlude(),
                         ),
                 )
             });
@@ -2070,10 +2472,6 @@ impl Render for Player {
                     player.open_settings(window, cx)
                 }),
             )
-            .on_action(cx.listener(|player, _: &ShowSidebar, _, cx| {
-                player.sidebar_open = !player.sidebar_open;
-                cx.notify();
-            }))
             .on_action(
                 cx.listener(|player, _: &Previous, window, cx| player.next_item(-1, window, cx)),
             )
@@ -2095,11 +2493,17 @@ impl Render for Player {
                 cx.listener(|player, _: &ExtractAudio, window, cx| player.export_audio(window, cx)),
             )
             .on_action(cx.listener(|player, _: &ExportVideo, window, cx| {
-                player.open_video_export(false, window, cx)
+                player.open_video_export(false, false, window, cx)
+            }))
+            .on_action(cx.listener(|player, _: &TrimVideo, window, cx| {
+                player.open_video_export(false, true, window, cx)
             }))
             .on_action(cx.listener(|player, _: &ExportGif, window, cx| {
-                player.open_video_export(true, window, cx)
+                player.open_video_export(true, true, window, cx)
             }))
+            .on_action(cx.listener(|player, _: &SetAbLoopA, _, cx| player.set_ab_loop_a(cx)))
+            .on_action(cx.listener(|player, _: &SetAbLoopB, _, cx| player.set_ab_loop_b(cx)))
+            .on_action(cx.listener(|player, _: &ClearAbLoop, _, cx| player.clear_ab_loop(cx)))
             .on_action(cx.listener(|player, _: &ActualSize, window, cx| {
                 player.toggle_actual_size(window, cx);
             }))
@@ -2174,9 +2578,19 @@ impl Render for Player {
                 player.fullscreen_controls_until = None;
                 window.toggle_fullscreen();
             }))
+            .on_action(cx.listener(|player, _: &ToggleEnhance, _, cx| {
+                player.change_picture(cx, |picture| picture.enhanced = !picture.enhanced);
+            }))
             .on_action(cx.listener(|player, _: &LeaveFullscreen, window, cx| {
-                if player.close_playback_menu(window) || std::mem::take(&mut player.home_menu_open)
+                if player.media_info.take().is_some()
+                    || player.close_context_menu()
+                    || player.close_playback_menu(window)
+                    || std::mem::take(&mut player.home_menu_open)
                 {
+                    cx.notify();
+                } else if player.error.is_some() {
+                    player.reset_media(window, cx);
+                    player.error = None;
                     cx.notify();
                 } else if window.is_fullscreen() {
                     player.fullscreen_controls_until = None;
@@ -2193,9 +2607,6 @@ impl Render for Player {
                         .on_children_prepainted({
                             let stage_bounds = self.stage_bounds.clone();
                             move |children, _, _| stage_bounds.set(children[0])
-                        })
-                        .when(self.sidebar_open, |this| {
-                            this.child(self.sidebar(!fullscreen, cx))
                         }),
                 ),
             )
@@ -2292,6 +2703,12 @@ impl Render for Player {
         })
         .when(!self.has_source() && !fullscreen, |this| {
             this.child(self.home_menu(cx))
+        })
+        .when_some(self.context_menu.as_ref(), |this, menu| {
+            this.child(self.render_context_menu(menu, window, cx))
+        })
+        .when_some(self.media_info.as_ref(), |this, modal| {
+            this.child(self.render_media_info_modal(modal, cx))
         })
         .when_some(self.settings.as_ref(), |this, settings| {
             this.child(self.settings_panel(settings, cx))
@@ -2440,7 +2857,7 @@ impl Player {
                         this.child(tool(action_button(
                             "extract-audio",
                             Icon::ExportAudio,
-                            "提取当前音轨为 WAV",
+                            "提取音轨",
                             ExtractAudio,
                             self.export_state.is_none(),
                         )))
@@ -2449,7 +2866,7 @@ impl Player {
                         this.child(tool(action_button(
                             "export-video",
                             Icon::ExportVideo,
-                            "导出视频为 MP4",
+                            "导出视频",
                             ExportVideo,
                             ButtonState::selected(self.video_export.is_some()),
                         )))
@@ -2479,6 +2896,7 @@ impl Player {
     }
 }
 
+#[derive(Clone, Copy)]
 enum ButtonState {
     Default,
     Transparent,
@@ -2529,14 +2947,35 @@ fn video_image(
     frame: Arc<RenderImage>,
     aspect_ratio: AspectRatio,
     actual_size: bool,
+    zoom: f32,
 ) -> gpui::AnyElement {
-    if !actual_size && let Some((width, height)) = aspect_ratio.dimensions() {
-        let dimensions = size(DevicePixels(width), DevicePixels(height));
+    let zoom = zoom.clamp(0.5, 2.0);
+    if (zoom - 1.0).abs() > 0.001
+        || (!actual_size && aspect_ratio.dimensions().is_some())
+    {
+        let fit = match (actual_size, aspect_ratio) {
+            (true, _) => ObjectFit::ScaleDown,
+            (_, AspectRatio::Fill) => ObjectFit::Cover,
+            _ => ObjectFit::Contain,
+        };
+        let dimensions = if !actual_size && let Some((width, height)) = aspect_ratio.dimensions() {
+            size(DevicePixels(width), DevicePixels(height))
+        } else {
+            frame.size(0)
+        };
         return canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let bounds = ObjectFit::Contain.get_bounds(bounds, dimensions);
-                if let Err(error) = window.paint_image(bounds, Default::default(), frame, 0, false)
+                let painted = fit.get_bounds(bounds, dimensions);
+                let painted = if (zoom - 1.0).abs() > 0.001 {
+                    Bounds::centered_at(
+                        painted.center(),
+                        size(painted.size.width * zoom, painted.size.height * zoom),
+                    )
+                } else {
+                    painted
+                };
+                if let Err(error) = window.paint_image(painted, Default::default(), frame, 0, false)
                 {
                     eprintln!("无法绘制视频画面 · {error}");
                 }
@@ -2612,7 +3051,7 @@ fn icon_button(
     label: impl Into<SharedString>,
     state: impl Into<ButtonState>,
 ) -> gpui::Stateful<gpui::Div> {
-    icon_button_with_size(id, icon, label, state, px(20.0))
+    icon_button_with_size(id, icon, label, state, px(22.0))
 }
 
 fn icon_button_with_size(
@@ -2626,7 +3065,7 @@ fn icon_button_with_size(
     let color = state.color();
     let label = label.into();
     button(id, state)
-        .w(px(36.0))
+        .w(px(38.0))
         .child(icon.element(color).size(icon_size))
         .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into())
 }
