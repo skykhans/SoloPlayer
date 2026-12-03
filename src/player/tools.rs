@@ -104,17 +104,20 @@ impl Player {
     pub(super) fn snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
         use crate::library::SnapshotMode;
 
+        let mode = self.library.snapshot_mode;
+        if mode == SnapshotMode::SaveAs && self.dialog_open > 0 {
+            return;
+        }
         let Some(frame) = &self.frame else {
             return;
         };
-        let format = self.library.snapshot_format;
-        let bytes = match self.capture_snapshot(frame, format) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.report_snapshot(format!("截图失败 · {error}"), cx);
-                return;
-            }
+        let dimensions = frame.size(0);
+        let width = u32::from(dimensions.width);
+        let height = u32::from(dimensions.height);
+        let Some(raw) = frame.as_bytes(0).map(|bytes| bytes.to_vec()) else {
+            return;
         };
+        let format = self.library.snapshot_format;
         let directory = self.library.snapshot_directory.clone().unwrap_or_else(|| {
             self.path
                 .as_deref()
@@ -122,38 +125,52 @@ impl Player {
                 .map(Path::to_owned)
                 .unwrap_or_else(std::env::temp_dir)
         });
-        let mode = self.library.snapshot_mode;
         let extension = format.extension();
         let default_name = format!("Solo Player.{extension}");
-        let target = (mode == SnapshotMode::SaveAs)
-            .then(|| cx.prompt_for_new_path(&directory, Some(&default_name)));
+        let target = if mode == SnapshotMode::SaveAs {
+            self.dialog_open += 1;
+            Some(cx.prompt_for_new_path(&directory, Some(&default_name)))
+        } else {
+            None
+        };
         cx.spawn_in(window, async move |view, cx| {
             let save_as = if let Some(target) = target {
-                let Ok(Ok(Some(path))) = target.await else {
+                let result = target.await;
+                let _ = view.update_in(cx, |player, _, _| {
+                    player.dialog_open = player.dialog_open.saturating_sub(1);
+                });
+                let Ok(Ok(Some(path))) = result else {
                     return;
                 };
                 Some(path)
             } else {
                 None
             };
-            let save = (|| -> std::io::Result<String> {
-                if let Some(path) = save_as {
-                    let path = save_snapshot_as(path, &bytes, extension)?;
-                    Ok(format!("已保存截图 · {}", path.display()))
-                } else if mode == SnapshotMode::SaveAndCopy {
-                    let mut output = tempfile::Builder::new()
-                        .prefix("Solo Player-")
-                        .suffix(&format!(".{extension}"))
-                        .tempfile_in(&directory)?;
-                    output.write_all(&bytes)?;
-                    let (_, path) = output.keep()?;
-                    Ok(format!("已保存并复制截图 · {}", path.display()))
-                } else {
-                    Ok("已复制截图".to_owned())
-                }
-            })();
-            let _ = view.update_in(cx, |player, _, cx| match save {
-                Ok(message) => {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = encode_snapshot(width, height, raw, format)?;
+                    let message = if let Some(path) = save_as {
+                        let path = save_snapshot_as(path, &bytes, extension)
+                            .map_err(|error| error.to_string())?;
+                        format!("已保存截图 · {}", path.display())
+                    } else if mode == SnapshotMode::SaveAndCopy {
+                        let mut output = tempfile::Builder::new()
+                            .prefix("Solo Player-")
+                            .suffix(&format!(".{extension}"))
+                            .tempfile_in(&directory)
+                            .map_err(|error| error.to_string())?;
+                        output.write_all(&bytes).map_err(|error| error.to_string())?;
+                        let (_, path) = output.keep().map_err(|error| error.to_string())?;
+                        format!("已保存并复制截图 · {}", path.display())
+                    } else {
+                        "已复制截图".to_owned()
+                    };
+                    Ok::<_, String>((message, bytes))
+                })
+                .await;
+            let _ = view.update_in(cx, |player, _, cx| match result {
+                Ok((message, bytes)) => {
                     if mode != SnapshotMode::SaveAs {
                         let format = match format {
                             SnapshotFormat::Png => gpui::ImageFormat::Png,
@@ -171,40 +188,33 @@ impl Player {
         .detach();
     }
 
-    fn capture_snapshot(
-        &self,
-        frame: &RenderImage,
-        format: SnapshotFormat,
-    ) -> Result<Vec<u8>, String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let file = temp.path().join(format!("snapshot.{}", format.extension()));
-        if let Some(media) = self.media.as_ref().filter(|_| !self.album_art) {
-            media.snapshot(&file)?;
-        } else {
-            let dimensions = frame.size(0);
-            let mut rgba = frame.as_bytes(0).expect("player frame").to_vec();
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            let rgba = image::RgbaImage::from_raw(
-                u32::from(dimensions.width),
-                u32::from(dimensions.height),
-                rgba,
-            )
-            .expect("packed player frame");
-            match format {
-                SnapshotFormat::Png => rgba.save(&file),
-                SnapshotFormat::Jpeg => image::DynamicImage::ImageRgba8(rgba).to_rgb8().save(&file),
-            }
-            .map_err(|error| error.to_string())?;
-        }
-        std::fs::read(file).map_err(|error| error.to_string())
-    }
-
     fn report_snapshot(&mut self, message: String, cx: &mut Context<Self>) {
         self.snapshot_notice = Some((message, Instant::now() + Duration::from_secs(3)));
         cx.notify();
     }
+}
+
+fn encode_snapshot(
+    width: u32,
+    height: u32,
+    mut bgra: Vec<u8>,
+    format: SnapshotFormat,
+) -> Result<Vec<u8>, String> {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let rgba = image::RgbaImage::from_raw(width, height, bgra).ok_or("无效的视频帧")?;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    match format {
+        SnapshotFormat::Png => rgba.write_to(&mut bytes, image::ImageFormat::Png),
+        SnapshotFormat::Jpeg => {
+            image::DynamicImage::ImageRgba8(rgba)
+                .to_rgb8()
+                .write_to(&mut bytes, image::ImageFormat::Jpeg)
+        }
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(bytes.into_inner())
 }
 
 fn save_snapshot_as(mut path: PathBuf, bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {

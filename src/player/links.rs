@@ -272,6 +272,7 @@ pub(super) struct LinkInput {
     layout: Option<(Bounds<Pixels>, ShapedLine)>,
     scroll: Pixels,
     invalid: bool,
+    embedded: bool,
 }
 
 impl LinkInput {
@@ -286,7 +287,13 @@ impl LinkInput {
             layout: None,
             scroll: px(0.0),
             invalid: false,
+            embedded: false,
         }
+    }
+
+    pub(super) fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self
     }
 
     fn selection(&self) -> Range<usize> {
@@ -528,14 +535,17 @@ impl Render for LinkInput {
             .track_focus(&self.focus)
             .flex_1()
             .min_w_0()
-            .h(px(36.0))
             .flex()
             .items_center()
-            .px_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(if self.invalid { ACCENT } else { BORDER }))
-            .bg(rgb(STAGE))
+            .when(!self.embedded, |this| {
+                this.h(px(36.0))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if self.invalid { ACCENT } else { BORDER }))
+                    .bg(rgb(STAGE))
+            })
+            .when(self.embedded, |this| this.h_full())
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(

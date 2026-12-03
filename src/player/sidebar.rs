@@ -116,7 +116,7 @@ impl Player {
             .flex_col()
             .border_l_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(SURFACE))
+            .bg(rgb(STAGE))
             .when(reserve_window_controls, |this| this.pt(px(TOOLBAR_HEIGHT)))
             .child(
                 div().flex().justify_between().p_3().children(
@@ -280,117 +280,229 @@ impl Player {
         } else {
             HomePage::Files
         };
+        let can_go_back = page != HomePage::Overview || !search.is_empty();
         let collapsed = self.home_rail_collapsed;
+        let rail_header = div()
+            .h(px(TOOLBAR_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .when(collapsed, |this| this.justify_center())
+            .when(!collapsed, |this| this.px_3().gap_2p5())
+            .child(
+                div()
+                    .size(px(26.0))
+                    .rounded_full()
+                    .bg(rgb(ACCENT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::Play.element(STAGE).size(px(13.0))),
+            )
+            .when(!collapsed, |this| {
+                this.child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child("Solo Player"),
+                )
+            });
+        let rail_header = make_window_drag_area(rail_header, cx);
         let rail = div()
-            .w(px(if collapsed { 56.0 } else { 148.0 }))
+            .w(px(if collapsed { 60.0 } else { 180.0 }))
             .flex_none()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_3()
-            .pt(px(TOOLBAR_HEIGHT))
-            .bg(rgb(0x171719))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(STAGE))
+            .child(rail_header)
             .child(
-                div().flex().flex_1().flex_col().gap_1().children(
-                    [
-                        (HomePage::Overview, Icon::Home, "首页"),
-                        (HomePage::Recent, Icon::History, "最近"),
-                        (HomePage::Files, Icon::Folder, "文件"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (target, icon, label))| {
-                        let state = ButtonState::selected(page == target);
-                        icon_label_button(("home-page", index), icon, label, state, collapsed)
-                            .on_click(cx.listener(move |player, _, window, cx| {
-                                player.home_page = target;
-                                player.home_search.update(cx, |input, cx| input.clear(cx));
-                                player.focus.focus(window);
-                                cx.notify();
-                            }))
-                    }),
-                ),
+                div()
+                    .flex()
+                    .flex_1()
+                    .flex_col()
+                    .gap_1()
+                    .px_2p5()
+                    .py_2()
+                    .children(
+                        [
+                            (HomePage::Overview, Icon::Home, "首页"),
+                            (HomePage::Recent, Icon::History, "最近"),
+                            (HomePage::Files, Icon::Folder, "文件"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (target, icon, label))| {
+                            nav_item(("home-page", index), icon, label, page == target, collapsed)
+                                .on_click(cx.listener(move |player, _, window, cx| {
+                                    player.home_page = target;
+                                    player.home_search.update(cx, |input, cx| input.clear(cx));
+                                    player.focus.focus(window);
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
             )
             .child(
-                icon_label_button(
-                    "toggle-home-navigation",
-                    if collapsed { Icon::Right } else { Icon::Left },
-                    if collapsed {
-                        "展开导航"
-                    } else {
-                        "收起导航"
-                    },
-                    ButtonState::Transparent,
-                    collapsed,
-                )
-                .on_click(cx.listener(|player, _, _, cx| {
-                    player.home_rail_collapsed = !player.home_rail_collapsed;
-                    cx.notify();
-                })),
+                div()
+                    .px_2p5()
+                    .pb_3()
+                    .pt_2()
+                    .flex()
+                    .when(collapsed, |this| this.justify_center())
+                    .child(
+                        icon_button_with_size(
+                            "toggle-home-navigation",
+                            Icon::PanelLeft,
+                            if collapsed {
+                                "展开导航"
+                            } else {
+                                "收起导航"
+                            },
+                            ButtonState::Transparent,
+                            px(18.0),
+                        )
+                        .size(px(34.0))
+                        .text_color(rgb(MUTED))
+                        .hover(|style| style.bg(rgb(0x1b1b1d)).text_color(rgb(TEXT)))
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            player.home_rail_collapsed = !player.home_rail_collapsed;
+                            cx.notify();
+                        })),
+                    ),
             );
+        let top_bar = div()
+            .h(px(TOOLBAR_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_6()
+            .child(
+                icon_button_with_size(
+                    "home-back",
+                    Icon::Left,
+                    "返回首页",
+                    can_go_back,
+                    px(16.0),
+                )
+                .size(px(32.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(0x131315))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(can_go_back, |this| {
+                    this.on_click(cx.listener(|player, _, window, cx| {
+                        player.home_page = HomePage::Overview;
+                        player.home_search.update(cx, |input, cx| input.clear(cx));
+                        player.focus.focus(window);
+                        cx.notify();
+                    }))
+                }),
+            )
+            .child(
+                div()
+                    .key_context("HomeSearch")
+                    .w(px(264.0))
+                    .max_w_full()
+                    .h(px(32.0))
+                    .px_2p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(0x131315))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_key_down(cx.listener(
+                        |player, event: &gpui::KeyDownEvent, window, cx| {
+                            match event.keystroke.key.as_str() {
+                                "escape" => player.focus.focus(window),
+                                "v" if event.keystroke.modifiers.secondary() => {
+                                    if let Some(text) =
+                                        cx.read_from_clipboard().and_then(|item| item.text())
+                                    {
+                                        player
+                                            .home_search
+                                            .update(cx, |input, cx| input.insert(&text, cx));
+                                    }
+                                }
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .child(Icon::Search.element(MUTED).size(px(15.0)))
+                    .child(self.home_search.clone()),
+            );
+        let top_bar = make_window_drag_area(top_bar, cx);
         let content = match page {
             HomePage::Overview => div()
                 .id("home-overview")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(div().flex().flex_wrap().gap_3().py_4().children([
-                    home_tile("home-open", Icon::Folder, "打开文件", Open),
-                    home_tile("home-link", Icon::Link, "打开链接", OpenLink),
-                    home_tile("home-photos", Icon::Album, "打开图片", OpenPhotos),
-                ]))
+                .px_6()
+                .pb_6()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_5()
+                        .pt_8()
+                        .pb_8()
+                        .children([
+                            home_tile("home-open", Icon::FolderPlay, "打开文件", Open),
+                            home_tile("home-link", Icon::Link, "打开链接", OpenLink),
+                            home_tile("home-photos", Icon::Album, "打开图片", OpenPhotos),
+                        ]),
+                )
                 .child(self.home_recent(false, window, cx))
                 .into_any_element(),
-            HomePage::Recent => self.home_recent(true, window, cx).into_any_element(),
-            HomePage::Files => self.home_files(&search, cx).into_any_element(),
-        };
-        div().size_full().flex().child(rail).child(
-            div()
+            HomePage::Recent => div()
                 .flex_1()
-                .min_w_0()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .gap_4()
-                .pt(px(TOOLBAR_HEIGHT))
-                .px_4()
-                .pb_3()
-                .child(
-                    div()
-                        .key_context("HomeSearch")
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .max_w(px(360.0))
-                        .on_key_down(cx.listener(
-                            |player, event: &gpui::KeyDownEvent, window, cx| {
-                                match event.keystroke.key.as_str() {
-                                    "escape" => player.focus.focus(window),
-                                    "v" if event.keystroke.modifiers.secondary() => {
-                                        if let Some(text) =
-                                            cx.read_from_clipboard().and_then(|item| item.text())
-                                        {
-                                            player
-                                                .home_search
-                                                .update(cx, |input, cx| input.insert(&text, cx));
-                                        }
-                                    }
-                                    _ => return,
-                                }
-                                cx.stop_propagation();
-                            },
-                        ))
-                        .child(Icon::Search.element(MUTED).size(px(17.0)))
-                        .child(self.home_search.clone()),
-                )
-                .child(content),
-        )
+                .px_6()
+                .pb_4()
+                .child(self.home_recent(true, window, cx))
+                .into_any_element(),
+            HomePage::Files => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .px_6()
+                .pb_4()
+                .child(self.home_files(&search, cx))
+                .into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .child(rail)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(top_bar)
+                    .child(content),
+            )
     }
 
     pub(super) fn home_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .absolute()
-            .top_2()
+            .top(px((TOOLBAR_HEIGHT - 36.0) / 2.0))
             .right(px(WINDOW_CONTROLS_WIDTH))
             .child(
                 icon_button(
@@ -477,19 +589,45 @@ impl Player {
                     .gap_x_2()
                     .child(
                         button("show-all-recent", ButtonState::Transparent)
+                            .px_0()
+                            .gap_1()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("最近播放 {count}"))
+                            .child("最近播放")
+                            .when(count > 0 && full, |this| {
+                                this.child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(rgb(MUTED))
+                                        .child(count.to_string()),
+                                )
+                            })
                             .when(!full, |this| {
-                                this.child(Icon::Right.element(MUTED)).on_click(cx.listener(
-                                    |player, _, _, cx| {
+                                this.child(Icon::Right.element(TEXT).size(px(16.0))).on_click(
+                                    cx.listener(|player, _, _, cx| {
                                         player.home_page = HomePage::Recent;
                                         cx.notify();
-                                    },
-                                ))
+                                    }),
+                                )
                             }),
                     )
                     .child(
                         button("home-hide-recent", ButtonState::Default)
+                            .h(px(32.0))
+                            .px_3()
+                            .gap_1p5()
+                            .rounded_lg()
+                            .bg(rgb(0x18181a))
+                            .border_1()
+                            .border_color(rgb(0x252528))
+                            .text_color(rgb(MUTED))
+                            .hover(|style| style.bg(rgb(0x222225)).text_color(rgb(TEXT)))
+                            .child(
+                                if hidden { Icon::EyeOff } else { Icon::Eye }
+                                    .element(MUTED)
+                                    .size(px(15.0)),
+                            )
                             .child(if hidden {
                                 "显示记录"
                             } else {
@@ -518,9 +656,9 @@ impl Player {
                                         player.load_thumbnail(&source, window, cx);
                                         let image = player.thumbnails.image(&source);
                                         div()
-                                            .pb_2()
+                                            .pb_3()
                                             .max_w(px(460.0))
-                                            .child(player.history_card(index, source, image, cx))
+                                            .child(player.home_history_card(index, source, image, cx))
                                     })
                                     .collect()
                             }),
@@ -533,15 +671,16 @@ impl Player {
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap_2()
-                            .children((0..count.min(4)).map(|index| {
+                            .gap_4()
+                            .children((0..count.min(3)).map(|index| {
                                 let source = self.library.history[index].source.clone();
                                 self.load_thumbnail(&source, window, cx);
                                 let image = self.thumbnails.image(&source);
                                 div()
-                                    .w(px(150.0))
-                                    .max_w_full()
-                                    .child(self.history_card(index, source, image, cx))
+                                    .flex_1()
+                                    .min_w(px(210.0))
+                                    .max_w(px(340.0))
+                                    .child(self.home_history_card(index, source, image, cx))
                             })),
                     )
                 }
@@ -619,7 +758,8 @@ impl Player {
     }
 
     fn load_thumbnail(&mut self, source: &Source, window: &Window, cx: &mut Context<Self>) {
-        if self.cache_settings_open()
+        if self.dialog_open > 0
+            || self.cache_settings_open()
             || self.thumbnails.loading.is_some()
             || self.thumbnails.contains(source)
         {
@@ -738,6 +878,28 @@ impl Player {
             ))
     }
 
+    fn home_history_card(
+        &self,
+        index: usize,
+        source: Source,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let label = source.label();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.history_card(index, source, image, cx))
+            .child(
+                div()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(label),
+            )
+    }
+
     fn history_card(
         &self,
         index: usize,
@@ -791,10 +953,16 @@ impl Player {
                 div()
                     .absolute()
                     .left_0()
+                    .right_0()
                     .bottom_0()
-                    .w(gpui::relative(fraction as f32))
                     .h(px(3.0))
-                    .bg(rgb(ACCENT)),
+                    .bg(gpui::rgba(0xffffff28))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(fraction as f32))
+                            .bg(rgb(ACCENT)),
+                    ),
             )
         })
         .child(
@@ -1019,21 +1187,92 @@ fn local_match(source: &Source, search: &str) -> bool {
         if search.is_empty() || path.to_string_lossy().to_lowercase().contains(search))
 }
 
-fn icon_label_button(
+fn make_window_drag_area(element: gpui::Div, cx: &Context<Player>) -> gpui::Div {
+    #[cfg(target_os = "windows")]
+    {
+        element.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|player, event: &MouseDownEvent, _, _| {
+                player.toolbar_drag = Some(event.position);
+            }),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        element.on_mouse_down(MouseButton::Left, |_, window, _| {
+            tools::start_window_drag(window);
+        })
+    }
+}
+
+fn nav_item(
     id: impl Into<ElementId>,
     icon: Icon,
     label: &'static str,
-    state: ButtonState,
+    selected: bool,
     collapsed: bool,
 ) -> gpui::Stateful<gpui::Div> {
+    let icon_color = if selected { TEXT } else { MUTED };
     if collapsed {
-        icon_button(id, icon, label, state).w_full()
+        div()
+            .id(id)
+            .relative()
+            .h(px(40.0))
+            .w_full()
+            .rounded_lg()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(selected, |this| {
+                this.bg(rgb(0x1b1b1d)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .w(px(3.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(rgb(ACCENT)),
+                )
+            })
+            .when(!selected, |this| this.hover(|style| style.bg(rgb(0x151517))))
+            .child(icon.element(icon_color).size(px(18.0)))
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(label.into())).into())
     } else {
-        let color = state.color();
-        button(id, state)
-            .justify_start()
-            .gap_2()
-            .child(icon.element(color))
+        div()
+            .id(id)
+            .relative()
+            .h(px(40.0))
+            .w_full()
+            .px_3()
+            .rounded_lg()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_sm()
+            .font_weight(if selected {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(rgb(if selected { TEXT } else { MUTED }))
+            .cursor_pointer()
+            .when(selected, |this| {
+                this.bg(rgb(0x1b1b1d)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .w(px(3.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(rgb(ACCENT)),
+                )
+            })
+            .when(!selected, |this| {
+                this.hover(|style| style.bg(rgb(0x151517)).text_color(rgb(TEXT)))
+            })
+            .child(icon.element(icon_color).size(px(18.0)))
             .child(label)
     }
 }
@@ -1061,14 +1300,25 @@ fn home_tile(
     label: &'static str,
     action: impl Action,
 ) -> gpui::Stateful<gpui::Div> {
-    button(id, ButtonState::Default)
+    div()
+        .id(id)
+        .flex()
         .flex_col()
-        .size(px(104.0))
-        .gap_3()
+        .items_center()
+        .justify_center()
+        .w(px(176.0))
+        .h(px(176.0))
+        .gap_4()
+        .rounded_xl()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(SURFACE))
-        .child(icon.element(TEXT).size(px(28.0)))
+        .border_color(rgb(0x222225))
+        .bg(rgb(0x18181a))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(TEXT))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x212124)).border_color(rgb(0x323236)))
+        .child(icon.element(TEXT).size(px(42.0)))
         .child(label)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
@@ -1096,7 +1346,7 @@ fn thumbnail_card(id: impl Into<ElementId>, selected: bool) -> gpui::Stateful<gp
         .id(id)
         .relative()
         .w_full()
-        .rounded_md()
+        .rounded_lg()
         .overflow_hidden()
         .border_1()
         .border_color(rgb(if selected { ACCENT } else { BORDER }))
@@ -1123,14 +1373,14 @@ fn thumbnail(image: Option<Arc<RenderImage>>, source: &Source) -> gpui::Div {
     div()
         .w_full()
         .h(px(136.0))
-        .bg(rgb(STAGE))
+        .bg(rgb(0x141416))
         .flex()
         .items_center()
         .justify_center()
         .child(match image {
             Some(frame) => img(frame)
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             None => icon.element(MUTED).size(px(26.0)).into_any_element(),
         })

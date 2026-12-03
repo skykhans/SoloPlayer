@@ -204,6 +204,7 @@ pub struct Player {
     previous_viewport: Option<Size<Pixels>>,
     stage_bounds: Rc<Cell<Bounds<Pixels>>>,
     redraw: bool,
+    pub(super) dialog_open: usize,
 }
 
 impl Player {
@@ -225,7 +226,8 @@ impl Player {
             });
         let focus = cx.focus_handle();
         focus.focus(window);
-        let home_search = cx.new(|cx| links::LinkInput::new(cx.focus_handle(), "搜索本地媒体"));
+        let home_search =
+            cx.new(|cx| links::LinkInput::new(cx.focus_handle(), "搜索文件").embedded());
         cx.observe(&home_search, |_, _, cx| cx.notify()).detach();
         let library_error = library.as_ref().err().cloned();
         let library_path = library_path.filter(|_| library.is_ok());
@@ -316,6 +318,7 @@ impl Player {
             previous_viewport: None,
             stage_bounds: Rc::new(Cell::new(Bounds::default())),
             redraw: false,
+            dialog_open: 0,
         };
         if !paths.is_empty() {
             player.add_paths(paths, true, window, cx);
@@ -642,7 +645,9 @@ impl Player {
 
     fn reset_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.media_generation += 1;
-        self.media = None;
+        if let Some(media) = self.media.take() {
+            media.close_in_background();
+        }
         self.smart.reset();
         self.stop_torrent();
         if self.torrent_picker.take().is_some() && self.links.is_none() {
@@ -795,6 +800,9 @@ impl Player {
     }
 
     fn pick(&mut self, kind: Picker, window: &Window, cx: &mut Context<Self>) {
+        if self.dialog_open > 0 {
+            return;
+        }
         let generation = self.media_generation;
         let folder = kind == Picker::Folder;
         let selected = cx.prompt_for_paths(PathPromptOptions {
@@ -812,9 +820,12 @@ impl Player {
                 .into(),
             ),
         });
+        self.dialog_open += 1;
         cx.spawn_in(window, async move |view, cx| {
-            if let Ok(Ok(Some(paths))) = selected.await {
-                let _ = view.update_in(cx, |player, window, cx| {
+            let selected = selected.await;
+            let _ = view.update_in(cx, |player, window, cx| {
+                player.dialog_open = player.dialog_open.saturating_sub(1);
+                if let Ok(Ok(Some(paths))) = selected {
                     if kind == Picker::Photos {
                         let images: Vec<_> =
                             paths.into_iter().filter(|path| is_photo(path)).collect();
@@ -836,8 +847,8 @@ impl Player {
                             }
                         }
                     }
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -939,6 +950,9 @@ impl Player {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
+        if self.dialog_open > 0 {
+            return Duration::from_millis(100);
+        }
         self.detect_clipboard_link(window, cx);
         #[cfg(target_os = "windows")]
         if self.library.pause_when_minimized
@@ -1901,7 +1915,9 @@ impl Render for Player {
                         })),
                 )
             })
-            .when((stage_hovered || toolbar_visible) && !fullscreen, |this| {
+            .when(
+                self.has_source() && (stage_hovered || toolbar_visible) && !fullscreen,
+                |this| {
                 let drag_area = div()
                     .absolute()
                     .top_0()
@@ -2016,7 +2032,7 @@ impl Render for Player {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(SURFACE))
+            .bg(rgb(STAGE))
             .text_color(rgb(TEXT))
             .on_drop(cx.listener(|player, files: &ExternalPaths, window, cx| {
                 player.add_paths(files.paths().to_vec(), true, window, cx);

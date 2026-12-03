@@ -94,6 +94,9 @@ impl Player {
     }
 
     pub(super) fn export_audio(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.dialog_open > 0 {
+            return;
+        }
         let (None, Some((input, track)), Ok(engine)) =
             (&self.export_state, self.audio_export_source(), &self.engine)
         else {
@@ -106,12 +109,14 @@ impl Player {
             input.parent().expect("absolute media path"),
             suggested.file_name().and_then(|name| name.to_str()),
         );
+        self.dialog_open += 1;
         self.notice = None;
         self.export_state = Some(ExportState::ChoosingPath);
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let target = target.await;
             let _ = view.update_in(cx, |player, _, cx| {
+                player.dialog_open = player.dialog_open.saturating_sub(1);
                 player.export_state = match target {
                     Ok(Ok(Some(mut output))) => {
                         output.set_extension("wav");

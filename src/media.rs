@@ -460,16 +460,6 @@ impl Media {
         })
     }
 
-    pub fn snapshot(&self, path: &Path) -> Result<()> {
-        let path = CString::new(Self::file_location(path)?).map_err(|error| error.to_string())?;
-        self.command([
-            c"screenshot-to-file".as_ptr(),
-            path.as_ptr(),
-            c"subtitles".as_ptr(),
-            ptr::null(),
-        ])
-    }
-
     pub fn commit_seek(&mut self, position: f64, exact: bool) -> Result<()> {
         if self.exact_seek != exact {
             let mode = if exact { c"yes" } else { c"no" };
@@ -874,6 +864,19 @@ impl Media {
         Some(text)
     }
 
+    pub fn close_in_background(self) {
+        #[expect(dead_code)]
+        struct Owned(Media);
+        // SAFETY: libmpv handles and software render contexts are safe to destroy
+        // on another thread once exclusively owned and no longer accessed on the UI thread.
+        unsafe impl Send for Owned {}
+
+        let owned = Owned(self);
+        let _ = std::thread::Builder::new()
+            .name("solo-mpv-close".into())
+            .spawn(move || drop(owned));
+    }
+
     fn set_property<T>(&self, name: &CStr, format: c_int, value: T) -> Result<()> {
         self.api.check(unsafe {
             (self.api.mpv_set_property)(
@@ -890,6 +893,11 @@ impl Drop for Media {
     fn drop(&mut self) {
         unsafe {
             if let Some(render) = self.render {
+                (self.api.mpv_render_context_set_update_callback)(
+                    render.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                );
                 (self.api.mpv_render_context_free)(render.as_ptr());
             }
             (self.api.mpv_terminate_destroy)(self.handle.as_ptr());

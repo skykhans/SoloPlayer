@@ -488,6 +488,9 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_open > 0 {
+            return;
+        }
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -501,11 +504,14 @@ impl Player {
                 .into(),
             ),
         });
+        self.dialog_open += 1;
         cx.spawn_in(window, async move |view, cx| {
-            if let Ok(Ok(Some(paths))) = selection.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = view.update_in(cx, |player, window, cx| {
+            let selection = selection.await;
+            let _ = view.update_in(cx, |player, window, cx| {
+                player.dialog_open = player.dialog_open.saturating_sub(1);
+                if let Ok(Ok(Some(paths))) = selection
+                    && let Some(path) = paths.into_iter().next()
+                {
                     if cache {
                         if player.library.cache_directory.as_ref() != Some(&path) {
                             player.clear_bt_cache(window, cx);
@@ -516,8 +522,8 @@ impl Player {
                     }
                     player.save_library();
                     cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
     }
