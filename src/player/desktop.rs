@@ -12,7 +12,7 @@ mod windows_desktop {
             Graphics::Dwm::{
                 DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
                 DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-                DwmGetWindowAttribute, DwmSetWindowAttribute,
+                DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
             },
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -23,6 +23,7 @@ mod windows_desktop {
                 RegGetValueW, RegSetKeyValueW,
             },
             UI::{
+                Controls::MARGINS,
                 Shell::{
                     Common::COMDLG_FILTERSPEC, DefSubclassProc, FOS_ALLOWMULTISELECT,
                     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog,
@@ -33,10 +34,11 @@ mod windows_desktop {
                     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetWindowRect, HICON,
                     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
                     HTTOPLEFT, HTTOPRIGHT, ICON_SMALL, IsIconic, IsZoomed, MF_STRING, PostMessageW,
-                    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-                    SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                    TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_NCDESTROY,
-                    WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
+                    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+                    SetForegroundWindow, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                    TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_NCCALCSIZE,
+                    WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
                 },
             },
         },
@@ -47,6 +49,7 @@ mod windows_desktop {
     const NAME: PCWSTR = w!("Solo Player");
     const TRAY_MESSAGE: u32 = WM_APP + 0x511;
     const SUBCLASS: usize = TRAY_MESSAGE as usize;
+    const FRAME_SUBCLASS: usize = TRAY_MESSAGE as usize + 1;
 
     fn hwnd(window: &Window) -> HWND {
         let handle = HasWindowHandle::window_handle(window).expect("native window handle");
@@ -72,7 +75,92 @@ mod windows_desktop {
                 (&DWMWA_COLOR_NONE as *const u32).cast(),
                 size_of::<u32>() as u32,
             );
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let _ = SetWindowSubclass(hwnd, Some(frame_message), FRAME_SUBCLASS, 0);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
+    }
+
+    unsafe extern "system" fn frame_message(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(frame_message), FRAME_SUBCLASS);
+            }
+        } else if msg == WM_NCCALCSIZE && wparam.0 != 0 && !unsafe { IsZoomed(hwnd).as_bool() } {
+            let params = lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
+            let orig_top = unsafe { (*params).rgrc[0].top };
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            unsafe {
+                if (*params).rgrc[0].top > orig_top {
+                    (*params).rgrc[0].top = orig_top;
+                }
+            }
+            return res;
+        } else if msg == WM_NCHITTEST {
+            let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if !unsafe { IsZoomed(hwnd).as_bool() }
+                && !unsafe { IsIconic(hwnd).as_bool() }
+                && (hit.0 == HTCLIENT as isize || hit.0 == 0)
+            {
+                let mut rect = RECT::default();
+                let has_rect = unsafe {
+                    DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&mut rect as *mut RECT).cast(),
+                        size_of::<RECT>() as u32,
+                    )
+                    .is_ok()
+                        || GetWindowRect(hwnd, &mut rect).is_ok()
+                };
+                if has_rect {
+                    let x = (lparam.0 & 0xffff) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                    let border = 8;
+                    let left = x < rect.left + border;
+                    let right = x >= rect.right - border;
+                    let top = y < rect.top + border;
+                    let bottom = y >= rect.bottom - border;
+                    let edge = match (left, right, top, bottom) {
+                        (true, _, true, _) => Some(HTTOPLEFT),
+                        (_, true, true, _) => Some(HTTOPRIGHT),
+                        (true, _, _, true) => Some(HTBOTTOMLEFT),
+                        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                        (true, _, _, _) => Some(HTLEFT),
+                        (_, true, _, _) => Some(HTRIGHT),
+                        (_, _, true, _) => Some(HTTOP),
+                        (_, _, _, true) => Some(HTBOTTOM),
+                        _ => None,
+                    };
+                    if let Some(edge) = edge {
+                        return LRESULT(edge as isize);
+                    }
+                }
+            }
+            return hit;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
 
     pub(in crate::player) fn is_minimized(window: &Window) -> bool {
@@ -315,48 +403,6 @@ mod windows_desktop {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_ADD, &state.icon);
             }
-        } else if msg == WM_NCHITTEST {
-            let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            if hit.0 == HTCLIENT as isize
-                && !unsafe { IsZoomed(hwnd).as_bool() }
-                && !unsafe { IsIconic(hwnd).as_bool() }
-            {
-                let mut rect = RECT::default();
-                let has_rect = unsafe {
-                    DwmGetWindowAttribute(
-                        hwnd,
-                        DWMWA_EXTENDED_FRAME_BOUNDS,
-                        (&mut rect as *mut RECT).cast(),
-                        size_of::<RECT>() as u32,
-                    )
-                    .is_ok()
-                        || GetWindowRect(hwnd, &mut rect).is_ok()
-                };
-                if has_rect {
-                    let x = (lparam.0 & 0xffff) as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-                    let border = 8;
-                    let left = x < rect.left + border;
-                    let right = x >= rect.right - border;
-                    let top = y < rect.top + border;
-                    let bottom = y >= rect.bottom - border;
-                    let edge = match (left, right, top, bottom) {
-                        (true, false, true, false) => Some(HTTOPLEFT),
-                        (false, true, true, false) => Some(HTTOPRIGHT),
-                        (true, false, false, true) => Some(HTBOTTOMLEFT),
-                        (false, true, false, true) => Some(HTBOTTOMRIGHT),
-                        (true, false, false, false) => Some(HTLEFT),
-                        (false, true, false, false) => Some(HTRIGHT),
-                        (false, false, true, false) => Some(HTTOP),
-                        (false, false, false, true) => Some(HTBOTTOM),
-                        _ => None,
-                    };
-                    if let Some(code) = edge {
-                        return LRESULT(code as isize);
-                    }
-                }
-            }
-            return hit;
         }
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }

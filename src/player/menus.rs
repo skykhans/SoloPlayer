@@ -23,12 +23,11 @@ impl PlaybackMenu {
 
 const PLAYBACK_MENU_GAP: Pixels = px(8.0);
 
-const PICTURE_RATIOS: [(AspectRatio, &str); 6] = [
+const PICTURE_RATIOS: [(AspectRatio, &str); 5] = [
     (AspectRatio::Original, "原始"),
     (AspectRatio::Fill, "铺满"),
     (AspectRatio::Wide, "16:9"),
     (AspectRatio::Standard, "4:3"),
-    (AspectRatio::Square, "1:1"),
     (AspectRatio::Ultrawide, "21:9"),
 ];
 
@@ -269,7 +268,7 @@ impl Player {
             .text_color(rgb(TEXT))
             .font_weight(FontWeight::NORMAL)
             .text_sm()
-            .p_2()
+            .p_3()
             .child(content)
     }
 
@@ -313,12 +312,15 @@ impl Player {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .justify_between()
                     .items_center()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(rgb(0x2a2a2e))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("画面"))
                     .child(
                         styled_button("reset-picture", ButtonState::Default)
@@ -335,149 +337,125 @@ impl Player {
                     ),
             )
             .child(
-                div().flex().flex_wrap().gap_1().children(
-                    PICTURE_RATIOS
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (ratio, label))| {
-                            styled_button(
-                                ("quick-aspect", index),
-                                ButtonState::selected(self.library.aspect_ratio == ratio),
-                            )
-                            .child(label)
-                            .on_click(cx.listener(
-                                move |player, _, window, cx| {
-                                    player.set_aspect_ratio(ratio, window, cx);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().w(px(56.0)).text_sm().text_color(rgb(MUTED)).child("画面比例"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .children(PICTURE_RATIOS.into_iter().enumerate().map(
+                                |(index, (ratio, label))| {
+                                    styled_button(
+                                        ("quick-aspect", index),
+                                        ButtonState::selected(self.library.aspect_ratio == ratio),
+                                    )
+                                    .flex_1()
+                                    .h(px(28.0))
+                                    .px_1()
+                                    .text_xs()
+                                    .child(label)
+                                    .on_click(cx.listener(move |player, _, window, cx| {
+                                        player.set_aspect_ratio(ratio, window, cx);
+                                    }))
                                 },
-                            ))
-                        }),
-                ),
+                            )),
+                    ),
             )
             .when(video, |this| {
                 this.child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().w(px(40.0)).text_sm().text_color(rgb(TEXT)).child("尺寸"))
+                        .items_start()
+                        .gap_3()
                         .child(
-                            styled_button(
-                                "window-scale-fit",
-                                ButtonState::selected(!self.actual_size),
-                            )
-                            .child("适应")
-                            .on_click(cx.listener(|player, _, window, cx| {
-                                player.set_window_scale(None, window, cx);
-                            })),
+                            div()
+                                .w(px(56.0))
+                                .pt_2()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("画面旋转"),
                         )
-                        .children(
-                            [(0.5_f32, "50%"), (1.0, "100%"), (2.0, "200%")]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, (scale, label))| {
-                                    styled_button(
-                                        ("window-scale", index),
-                                        ButtonState::selected(
-                                            self.actual_size && (scale - 1.0).abs() < f32::EPSILON,
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            styled_button("rotate-left", ButtonState::Default)
+                                                .flex_1()
+                                                .h(px(34.0))
+                                                .gap_1p5()
+                                                .child(Icon::RotateLeft.element(TEXT).size(px(15.0)))
+                                                .child("向左旋转")
+                                                .on_click(cx.listener(|player, _, window, cx| {
+                                                    player.rotate(Some(-90), window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            styled_button("rotate-right", ButtonState::Default)
+                                                .flex_1()
+                                                .h(px(34.0))
+                                                .gap_1p5()
+                                                .child(
+                                                    Icon::RotateRight.element(TEXT).size(px(15.0)),
+                                                )
+                                                .child("向右旋转")
+                                                .on_click(cx.listener(|player, _, window, cx| {
+                                                    player.rotate(Some(90), window, cx);
+                                                })),
                                         ),
-                                    )
-                                    .child(label)
-                                    .on_click(cx.listener(
-                                        move |player, _, window, cx| {
-                                            player.set_window_scale(Some(scale), window, cx);
-                                        },
-                                    ))
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().w(px(40.0)).text_sm().text_color(rgb(TEXT)).child("缩放"))
-                        .child(
-                            styled_button("zoom-out", ButtonState::Default)
-                                .child("缩小")
-                                .on_click(cx.listener(|player, _, _, cx| {
-                                    player.set_picture_zoom(player.picture_zoom - 0.1, cx);
-                                })),
-                        )
-                        .child(
-                            styled_button(
-                                "zoom-reset",
-                                ButtonState::selected((self.picture_zoom - 1.0).abs() > 0.001),
-                            )
-                            .child(format!("{:.0}%", self.picture_zoom * 100.0))
-                            .on_click(cx.listener(|player, _, _, cx| {
-                                player.set_picture_zoom(1.0, cx);
-                            })),
-                        )
-                        .child(
-                            styled_button("zoom-in", ButtonState::Default)
-                                .child("放大")
-                                .on_click(cx.listener(|player, _, _, cx| {
-                                    player.set_picture_zoom(player.picture_zoom + 0.1, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(action_button(
-                            "rotate-right",
-                            Icon::RotateRight,
-                            "向右旋转 90° · R",
-                            RotateRight,
-                            video,
-                        ))
-                        .child(action_button(
-                            "rotate-left",
-                            Icon::RotateLeft,
-                            "向左旋转 90° · Shift+R",
-                            RotateLeft,
-                            video,
-                        ))
-                        .children(
-                            [
-                                (
-                                    true,
-                                    Icon::FlipHorizontal,
-                                    "水平翻转",
-                                    picture.flip_horizontal,
-                                ),
-                                (false, Icon::FlipVertical, "垂直翻转", picture.flip_vertical),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (horizontal, icon, label, selected))| {
-                                icon_button(
-                                    ("picture-flip", index),
-                                    icon,
-                                    label,
-                                    ButtonState::selected(selected),
                                 )
-                                .on_click(cx.listener(move |player, _, _, cx| {
-                                    player.change_picture(cx, |picture| {
-                                        let flipped = if horizontal {
-                                            &mut picture.flip_horizontal
-                                        } else {
-                                            &mut picture.flip_vertical
-                                        };
-                                        *flipped = !*flipped;
-                                    });
-                                }))
-                            }),
-                        )
-                        .child(action_button(
-                            "reset-rotation",
-                            Icon::ResetRotation,
-                            "恢复方向",
-                            ResetRotation,
-                            video,
-                        )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            styled_button(
+                                                "flip-horizontal",
+                                                ButtonState::selected(picture.flip_horizontal),
+                                            )
+                                            .flex_1()
+                                            .h(px(34.0))
+                                            .gap_1p5()
+                                            .child(
+                                                Icon::FlipHorizontal.element(TEXT).size(px(15.0)),
+                                            )
+                                            .child("水平翻转")
+                                            .on_click(cx.listener(|player, _, _, cx| {
+                                                player.change_picture(cx, |picture| {
+                                                    picture.flip_horizontal =
+                                                        !picture.flip_horizontal;
+                                                });
+                                            })),
+                                        )
+                                        .child(
+                                            styled_button(
+                                                "flip-vertical",
+                                                ButtonState::selected(picture.flip_vertical),
+                                            )
+                                            .flex_1()
+                                            .h(px(34.0))
+                                            .gap_1p5()
+                                            .child(Icon::FlipVertical.element(TEXT).size(px(15.0)))
+                                            .child("垂直翻转")
+                                            .on_click(cx.listener(|player, _, _, cx| {
+                                                player.change_picture(cx, |picture| {
+                                                    picture.flip_vertical = !picture.flip_vertical;
+                                                });
+                                            })),
+                                        ),
+                                ),
+                        ),
                 )
                 .children(
                     [
@@ -491,23 +469,60 @@ impl Player {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(div().w(px(52.0)).child(label))
+                            .child(div().w(px(56.0)).text_sm().text_color(rgb(MUTED)).child(label))
                             .child(self.slider(slider, cx).flex_1())
-                            .child(div().w_8().text_right().child(value.to_string()))
+                            .child(
+                                div()
+                                    .w_7()
+                                    .text_right()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(value.to_string()),
+                            )
                     }),
                 )
                 .child(
-                    styled_button("enhance-picture", ButtonState::selected(picture.enhanced))
-                        .justify_start()
-                        .child(if picture.enhanced {
-                            "画质增强 · 开"
-                        } else {
-                            "画质增强 · 关"
-                        })
-                        .on_click(cx.listener(|player, _, _, cx| {
-                            player
-                                .change_picture(cx, |picture| picture.enhanced = !picture.enhanced);
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(div().text_sm().text_color(rgb(TEXT)).child("画质增强"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("提升色彩对比度，画面更鲜艳"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("enhance-picture")
+                                .w(px(38.0))
+                                .h(px(22.0))
+                                .rounded_full()
+                                .p(px(3.0))
+                                .flex()
+                                .items_center()
+                                .bg(if picture.enhanced {
+                                    rgb(ACCENT).into()
+                                } else {
+                                    gpui::rgba(0xffffff24)
+                                })
+                                .when(picture.enhanced, |this| this.justify_end())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|player, _, _, cx| {
+                                    player.change_picture(cx, |picture| {
+                                        picture.enhanced = !picture.enhanced
+                                    });
+                                }))
+                                .child(div().size(px(16.0)).rounded_full().bg(rgb(0xffffff))),
+                        ),
                 )
             })
     }

@@ -300,15 +300,33 @@ pub(super) fn set_topmost(window: &Window, topmost: bool) -> Result<(), String> 
     Ok(())
 }
 
+pub(super) fn minimize_window(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+
+        if let Ok(hwnd) = native_window(window) {
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            return;
+        }
+    }
+    window.minimize_window();
+}
+
 pub(super) fn toggle_maximized(window: &Window) {
     #[cfg(target_os = "windows")]
-    if window.is_maximized() {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE, ShowWindow};
 
-        if let Ok(window) = native_window(window) {
-            let _ = unsafe { ShowWindowAsync(window, SW_RESTORE) };
+        if let Ok(hwnd) = native_window(window) {
+            let cmd = if window.is_maximized() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            let _ = unsafe { ShowWindow(hwnd, cmd) };
+            return;
         }
-        return;
     }
     window.zoom_window();
 }

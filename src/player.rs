@@ -104,8 +104,14 @@ const PREVIEW_WIDTH: f32 = 192.0;
 const TOOLBAR_HEIGHT: f32 = 50.0;
 const WINDOW_BUTTON_SIZE: f32 = 32.0;
 const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_BUTTON_SIZE * 4.0 + 12.0 + 24.0;
-pub(crate) const MIN_WINDOW_WIDTH: f32 = 540.0;
-pub(crate) const MIN_WINDOW_HEIGHT: f32 = 360.0;
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 900.0;
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 580.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoveredCard {
+    History(usize),
+    Queue(usize),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slider {
@@ -177,6 +183,7 @@ pub struct Player {
     pointer_inside: bool,
     #[cfg(target_os = "windows")]
     toolbar_drag: Option<Point<Pixels>>,
+    stage_drag_origin: Option<Point<Pixels>>,
     fullscreen_controls_until: Option<Instant>,
     links: Option<gpui::Entity<links::LinkInput>>,
     last_clipboard_link: Option<String>,
@@ -184,6 +191,8 @@ pub struct Player {
     home_page: HomePage,
     home_rail_collapsed: bool,
     home_menu_open: bool,
+    hovered_card: Option<HoveredCard>,
+    last_unhovered_card: Option<HoveredCard>,
     home_search: gpui::Entity<links::LinkInput>,
     library: Library,
     saved_library: Library,
@@ -297,6 +306,7 @@ impl Player {
             pointer_inside: false,
             #[cfg(target_os = "windows")]
             toolbar_drag: None,
+            stage_drag_origin: None,
             fullscreen_controls_until: None,
             links: None,
             last_clipboard_link: None,
@@ -304,6 +314,8 @@ impl Player {
             home_page: HomePage::Overview,
             home_rail_collapsed: false,
             home_menu_open: false,
+            hovered_card: None,
+            last_unhovered_card: None,
             home_search,
             saved_library,
             library,
@@ -387,6 +399,28 @@ impl Player {
         })
         .detach();
         player
+    }
+
+    fn update_hovered_card(
+        &mut self,
+        target: HoveredCard,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if hovered {
+            Some(target)
+        } else if self.hovered_card == Some(target) {
+            None
+        } else {
+            return;
+        };
+        if self.hovered_card != next {
+            if let Some(prev) = self.hovered_card {
+                self.last_unhovered_card = Some(prev);
+            }
+            self.hovered_card = next;
+            cx.notify();
+        }
     }
 
     fn request_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -1353,6 +1387,7 @@ impl Player {
                 if replay {
                     self.seek(0.0, cx);
                 }
+                cx.notify();
             }
         } else if self.media.is_none()
             && self.torrent.is_none()
@@ -2245,9 +2280,39 @@ impl Render for Player {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|player, event: &MouseDownEvent, _, _| {
+                                player.stage_drag_origin = Some(event.position);
                                 if event.click_count == 2 {
                                     player.stage_click = None;
                                 }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|player, event: &MouseMoveEvent, window, cx| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                player.stage_drag_origin = None;
+                            } else if let Some(origin) = player.stage_drag_origin
+                                && !window.is_fullscreen()
+                                && player.drag.is_none()
+                                && ((event.position.x - origin.x).abs() >= px(5.0)
+                                    || (event.position.y - origin.y).abs() >= px(5.0))
+                            {
+                                player.stage_drag_origin = None;
+                                player.stage_click = None;
+                                #[cfg(target_os = "windows")]
+                                if window.is_maximized() {
+                                    tools::restore_for_drag(
+                                        window,
+                                        origin.x / window.viewport_size().width,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                tools::start_window_drag(window);
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|player, _: &MouseUpEvent, _, _| {
+                                player.stage_drag_origin = None;
                             }),
                         )
                         .on_mouse_down(
@@ -2295,7 +2360,8 @@ impl Render for Player {
                             }
                             match click.click_count() {
                                 1 => {
-                                    let delay = tools::double_click_interval();
+                                    let delay = tools::double_click_interval()
+                                        .min(Duration::from_millis(150));
                                     player.stage_click =
                                         Some(cx.spawn_in(window, async move |view, cx| {
                                             cx.background_executor().timer(delay).await;
@@ -2305,12 +2371,11 @@ impl Render for Player {
                                         }));
                                 }
                                 2 => {
+                                    player.stage_click = None;
                                     if window.is_fullscreen() {
                                         player.fullscreen_controls_until = None;
-                                        window.toggle_fullscreen();
-                                    } else {
-                                        tools::toggle_maximized(window);
                                     }
+                                    window.toggle_fullscreen();
                                 }
                                 _ => {}
                             }
@@ -2788,6 +2853,7 @@ impl Player {
                     .flex()
                     .gap_1()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         icon_button_with_size(
                             "window-topmost",
@@ -2811,11 +2877,15 @@ impl Player {
                     )
                     .child(
                         window_button("window-minimize", Icon::Minus, "最小化")
-                            .on_click(|_, window, _| window.minimize_window()),
+                            .on_click(|_, window, _| tools::minimize_window(window)),
                     )
                     .child(
-                        window_button("window-maximize", maximize_icon, maximize_label)
-                            .on_click(|_, window, _| tools::toggle_maximized(window)),
+                        window_button("window-maximize", maximize_icon, maximize_label).on_click(
+                            |_, window, cx| {
+                                tools::toggle_maximized(window);
+                                cx.refresh_windows();
+                            },
+                        ),
                     )
                     .child(
                         window_button("window-close", Icon::Close, "关闭窗口").on_click(
@@ -3033,10 +3103,18 @@ fn styled_button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful
     let btn = button(id, state).h(px(30.0)).px_2p5().border_1();
     match state {
         ButtonState::Default => btn
-            .border_color(rgb(0x3a393c))
-            .bg(rgb(0x2a292c))
-            .hover(|style| style.bg(rgb(0x38373b)).border_color(rgb(0x4e4d52))),
-        ButtonState::Selected => btn.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)),
+            .border_color(gpui::rgba(0xffffff18))
+            .bg(gpui::rgba(0xffffff10))
+            .hover(|style| {
+                style
+                    .bg(gpui::rgba(0xffffff1e))
+                    .border_color(gpui::rgba(0xffffff2c))
+            }),
+        ButtonState::Selected => btn
+            .border_color(rgb(ACCENT))
+            .bg(gpui::rgba(0xf4a26124))
+            .text_color(rgb(ACCENT))
+            .hover(|style| style.bg(gpui::rgba(0xf4a26136))),
         ButtonState::Disabled => btn
             .border_color(gpui::rgba(0xffffff10))
             .bg(gpui::rgba(0xffffff05)),

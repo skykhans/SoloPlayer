@@ -175,7 +175,7 @@ impl Player {
             .child(
                 div()
                     .when(collapsed, |this| this.justify_center())
-                    .when(!collapsed, |this| this.px_4())
+                    .when(!collapsed, |this| this.px_3())
                     .pb_4()
                     .pt_2()
                     .flex()
@@ -279,14 +279,13 @@ impl Player {
                 .child(
                     div()
                         .flex_1()
-                        .min_h_0()
+                        .min_h(px(212.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             div()
                                 .flex()
-                                .flex_wrap()
                                 .justify_center()
                                 .gap_6()
                                 .children([
@@ -775,6 +774,39 @@ impl Player {
         ((available + 12.0) / 252.0).floor().max(1.0) as usize
     }
 
+    fn card_zoom_slot(
+        &self,
+        target: HoveredCard,
+        card: gpui::Stateful<gpui::Div>,
+    ) -> gpui::AnyElement {
+        use gpui::AnimationExt;
+
+        let (id_tag, index) = match target {
+            HoveredCard::History(index) => ("history-zoom", index),
+            HoveredCard::Queue(index) => ("queue-zoom", index),
+        };
+        let slot = div().w_full().h(px(147.0)).child(card);
+        if self.hovered_card == Some(target) {
+            slot.with_animation(
+                (id_tag, index * 2),
+                gpui::Animation::new(Duration::from_millis(160))
+                    .with_easing(gpui::ease_out_quint()),
+                |this, delta| this.p(px(6.0 * (1.0 - delta))),
+            )
+            .into_any_element()
+        } else if self.last_unhovered_card == Some(target) {
+            slot.with_animation(
+                (id_tag, index * 2 + 1),
+                gpui::Animation::new(Duration::from_millis(160))
+                    .with_easing(gpui::ease_out_quint()),
+                |this, delta| this.p(px(6.0 * delta)),
+            )
+            .into_any_element()
+        } else {
+            slot.p(px(6.0)).into_any_element()
+        }
+    }
+
     fn home_history_card(
         &self,
         index: usize,
@@ -783,17 +815,12 @@ impl Player {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let label = source.label();
+        let card = self.history_card(index, source, image, cx);
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(135.0))
-                    .child(self.history_card(index, source, image, cx)),
-            )
+            .child(self.card_zoom_slot(HoveredCard::History(index), card))
             .child(
                 div()
                     .max_h(px(40.0))
@@ -820,23 +847,16 @@ impl Player {
             }
             _ => None,
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(135.0))
-                    .child(
-                        thumbnail_card(("home-queue-row", index), selected)
-                    .group("queue-card")
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(tooltip_label.clone().into())).into())
-                    .on_click(cx.listener(move |player, _, window, cx| {
-                        player.play_item(index, true, window, cx);
-                    }))
-                    .child(thumbnail(image, &source))
+        let card = thumbnail_card(("home-queue-row", index), selected)
+            .group("queue-card")
+            .on_hover(cx.listener(move |player, is_hovered: &bool, _, cx| {
+                player.update_hovered_card(HoveredCard::Queue(index), *is_hovered, cx);
+            }))
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(tooltip_label.clone().into())).into())
+            .on_click(cx.listener(move |player, _, window, cx| {
+                player.play_item(index, true, window, cx);
+            }))
+            .child(thumbnail(image, &source))
                     .child(
                         div()
                             .absolute()
@@ -889,9 +909,12 @@ impl Player {
                                     cx.notify();
                                 },
                             )),
-                    ),
-            )
-            )
+                    );
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.card_zoom_slot(HoveredCard::Queue(index), card))
             .child(
                 div()
                     .max_h(px(40.0))
@@ -927,6 +950,9 @@ impl Player {
                 .is_some_and(|current| current.same_history_entry(&source)),
         )
         .group("history-card")
+        .on_hover(cx.listener(move |player, is_hovered: &bool, _, cx| {
+            player.update_hovered_card(HoveredCard::History(index), *is_hovered, cx);
+        }))
         .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone().into())).into())
         .on_click(
             cx.listener(move |player, event: &gpui::ClickEvent, window, cx| {
@@ -1297,7 +1323,7 @@ fn nav_item(
             .relative()
             .h(px(44.0))
             .w_full()
-            .px_3p5()
+            .px_2()
             .rounded_lg()
             .flex()
             .items_center()
@@ -1389,17 +1415,13 @@ fn equal_grid_row(cols: usize, cells: impl IntoIterator<Item = gpui::Div>) -> gp
     row
 }
 
-fn thumbnail_card(id: impl Into<ElementId>, selected: bool) -> gpui::Stateful<gpui::Div> {
+fn thumbnail_card(id: impl Into<ElementId>, _selected: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .absolute()
-        .inset_0()
+        .relative()
+        .size_full()
         .rounded_xl()
         .overflow_hidden()
-        .when(selected, |this| {
-            this.border_2().border_color(rgb(ACCENT))
-        })
-        .hover(|style| style.inset(px(-3.0)).shadow_lg())
         .cursor_pointer()
 }
 
@@ -1431,10 +1453,18 @@ fn thumbnail(image: Option<Arc<RenderImage>>, source: &Source) -> gpui::Div {
             Some(frame) => img(frame)
                 .size_full()
                 .rounded_xl()
-                .object_fit(ObjectFit::Contain)
+                .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             None => icon.element(MUTED).size(px(26.0)).into_any_element(),
         })
+        .child(
+            div()
+                .absolute()
+                .inset(px(-12.0))
+                .rounded(px(24.0))
+                .border(px(12.0))
+                .border_color(rgb(STAGE)),
+        )
 }
 
 fn empty(detail: impl Into<SharedString>) -> gpui::Div {

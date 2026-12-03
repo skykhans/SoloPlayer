@@ -356,6 +356,9 @@ impl Player {
                     .max_h_full()
                     .flex()
                     .overflow_hidden()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(gpui::rgba(0xffffff1a))
                     .text_color(rgb(TEXT))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -366,7 +369,9 @@ impl Player {
                             .flex_col()
                             .gap_1()
                             .rounded_l_xl()
-                            .bg(rgb(0x272629))
+                            .bg(gpui::rgba(0x1b1b1ed8))
+                            .border_r_1()
+                            .border_color(gpui::rgba(0xffffff10))
                             .p_3()
                             .child(
                                 div()
@@ -388,12 +393,23 @@ impl Player {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(index, item)| {
+                                    let active = page == item;
                                     button(
                                         ("settings-page", index),
-                                        ButtonState::selected(page == item),
+                                        if active {
+                                            ButtonState::ActiveTransparent
+                                        } else {
+                                            ButtonState::Transparent
+                                        },
                                     )
                                     .justify_start()
                                     .px_2()
+                                    .when(active, |this| {
+                                        this.bg(gpui::rgba(0xf4a26124))
+                                    })
+                                    .when(!active, |this| {
+                                        this.hover(|style| style.bg(gpui::rgba(0xffffff10)))
+                                    })
                                     .child(item.label())
                                     .on_click(cx.listener(
                                         move |player, _, _, cx| {
@@ -415,7 +431,7 @@ impl Player {
                             .flex()
                             .flex_col()
                             .rounded_r_xl()
-                            .bg(rgb(0x202022))
+                            .bg(gpui::rgba(0x141416d4))
                             .child(
                                 div().flex().flex_none().justify_end().pt_2().pr_2().child(
                                     icon_button(
@@ -498,7 +514,7 @@ impl Player {
                         .items_center()
                         .gap_2()
                         .child(
-                            div().flex_1().min_w_0().truncate().child(
+                            div().flex_1().min_w_0().truncate().text_sm().child(
                                 self.library
                                     .cache_directory
                                     .clone()
@@ -522,6 +538,7 @@ impl Player {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .text_sm()
                         .child(format!("{:.2} MB", thumbnails as f64 / 1_000_000.0))
                         .child(
                             settings_button("clear-thumbnail-cache", thumbnails.gt(&0).into())
@@ -541,6 +558,7 @@ impl Player {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .text_sm()
                         .child(format!("{:.2} MB", torrent as f64 / 1_000_000.0))
                         .child(
                             settings_button("clear-bt-cache", clearable.into())
@@ -626,7 +644,7 @@ impl Player {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().child(
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(
                         self.library.snapshot_directory.as_ref().map_or_else(
                             || "当前文件目录".to_owned(),
                             |path| path.display().to_string(),
@@ -1042,9 +1060,10 @@ impl Player {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .text_sm()
                     .child(div().flex_1().child(label))
                     .child(
-                        icon_button(
+                        stepper_button(
                             (label, 0_usize),
                             Icon::Minus,
                             format!("减小{label}"),
@@ -1067,7 +1086,7 @@ impl Player {
                             )),
                     )
                     .child(
-                        icon_button(
+                        stepper_button(
                             (label, 1_usize),
                             Icon::Plus,
                             format!("增大{label}"),
@@ -1143,6 +1162,21 @@ fn section(label: &'static str) -> gpui::Div {
 
 fn settings_button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::Div> {
     styled_button(id, state)
+}
+
+fn stepper_button(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let state: ButtonState = enabled.into();
+    let label = label.into();
+    settings_button(id, state)
+        .w(px(30.0))
+        .px_0()
+        .child(icon.element(state.color()).size(px(16.0)))
+        .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into())
 }
 
 fn option(
