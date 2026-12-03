@@ -1,6 +1,6 @@
 #[cfg(target_os = "windows")]
 mod windows_desktop {
-    use std::{cell::Cell, os::windows::ffi::OsStrExt};
+    use std::{cell::Cell, os::windows::ffi::OsStrExt, rc::Rc};
 
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -28,8 +28,9 @@ mod windows_desktop {
                     GetCursorPos, GetWindowLongW, GetWindowRect, HICON, HTBOTTOM, HTBOTTOMLEFT,
                     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
                     ICON_SMALL, IsIconic, IsZoomed, MF_STRING, PostMessageW,
-                    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow,
-                    ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE,
+                    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+                    SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                    TrackPopupMenu, WM_APP, WM_CLOSE,
                     WM_DPICHANGED, WM_GETICON, WM_LBUTTONUP, WM_NCDESTROY, WM_NCHITTEST, WM_NULL,
                     WM_RBUTTONUP, WM_SIZE, WS_THICKFRAME,
                 },
@@ -280,7 +281,7 @@ mod windows_desktop {
     }
 
     pub(in crate::player) struct Tray {
-        state: Box<TrayState>,
+        state: Rc<TrayState>,
     }
 
     struct TrayState {
@@ -307,7 +308,7 @@ mod windows_desktop {
             };
             let name = unsafe { NAME.as_wide() };
             icon.szTip[..name.len()].copy_from_slice(name);
-            let state = Box::new(TrayState {
+            let state = Rc::new(TrayState {
                 icon,
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                 hidden: Cell::new(false),
@@ -318,7 +319,7 @@ mod windows_desktop {
                     hwnd,
                     Some(tray_message),
                     SUBCLASS,
-                    (&*state as *const _) as usize,
+                    Rc::as_ptr(&state) as usize,
                 )
             };
             installed.ok().map_err(|error| error.to_string())?;
@@ -368,7 +369,9 @@ mod windows_desktop {
         _: usize,
         data: usize,
     ) -> LRESULT {
-        let state = unsafe { &*(data as *const TrayState) };
+        let ptr = data as *const TrayState;
+        unsafe { Rc::increment_strong_count(ptr) };
+        let state = unsafe { Rc::from_raw(ptr) };
         if msg == TRAY_MESSAGE {
             let command = match lparam.0 as u32 {
                 WM_LBUTTONUP => 1,
@@ -379,7 +382,12 @@ mod windows_desktop {
                 1 => {
                     state.remove_icon();
                     unsafe {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let show = if IsIconic(hwnd).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        };
+                        let _ = ShowWindow(hwnd, show);
                         let _ = SetForegroundWindow(hwnd);
                     }
                 }
@@ -466,9 +474,13 @@ pub(super) fn set_start_on_login(enabled: bool) -> Result<(), String> {
         } else {
             let description: id = msg_send![error, localizedDescription];
             let utf8: *const std::ffi::c_char = msg_send![description, UTF8String];
-            Err(std::ffi::CStr::from_ptr(utf8)
-                .to_string_lossy()
-                .into_owned())
+            if utf8.is_null() {
+                Err("无法修改开机自启状态".into())
+            } else {
+                Err(std::ffi::CStr::from_ptr(utf8)
+                    .to_string_lossy()
+                    .into_owned())
+            }
         }
     }
 }

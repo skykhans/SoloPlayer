@@ -78,7 +78,13 @@ impl Player {
 
     pub(super) fn adjust(&mut self, property: &'static CStr, delta: f64, cx: &mut Context<Self>) {
         self.control(cx, |media| {
-            media.set_number(property, media.number(property) + delta)
+            let mut value = media.number(property) + delta;
+            if property == c"sub-scale" {
+                value = value.clamp(0.1, 10.0);
+            } else if property == c"sub-pos" {
+                value = value.clamp(0.0, 150.0);
+            }
+            media.set_number(property, value)
         });
     }
 
@@ -177,7 +183,7 @@ impl Player {
         } else {
             let dimensions = frame.size(0);
             let mut rgba = frame.as_bytes(0).expect("player frame").to_vec();
-            for pixel in rgba.chunks_exact_mut(4) {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
             let rgba = image::RgbaImage::from_raw(
@@ -508,7 +514,13 @@ pub(super) fn resize_window(
             let window: id = *window;
             unsafe {
                 let frame = window.frame();
-                let screen: id = msg_send![window, screen];
+                let mut screen: id = msg_send![window, screen];
+                if screen.is_null() {
+                    screen = NSScreen::mainScreen(cocoa::base::nil);
+                }
+                if screen.is_null() {
+                    return;
+                }
                 let work: NSRect = screen.visibleFrame();
                 let content: NSRect = msg_send![window, contentRectForFrameRect: frame];
                 let border_width = frame.size.width - content.size.width;

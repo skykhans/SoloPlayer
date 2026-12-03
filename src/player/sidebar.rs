@@ -764,8 +764,13 @@ impl Player {
             }),
         )
         .child(thumbnail(image, &source))
-        .when(!source.is_photo() && entry.duration > 0.0, |this| {
-            let fraction = (entry.seconds / entry.duration).clamp(0.0, 1.0);
+        .when(
+            !source.is_photo()
+                && entry.duration.is_finite()
+                && entry.duration > 0.0
+                && entry.seconds.is_finite(),
+            |this| {
+                let fraction = (entry.seconds / entry.duration).clamp(0.0, 1.0);
             this.child(
                 div()
                     .absolute()
@@ -1103,13 +1108,12 @@ fn thumbnail(image: Option<Arc<RenderImage>>, source: &Source) -> gpui::Div {
     let icon = match source {
         Source::File(_) if source.is_photo() => Icon::Album,
         Source::File(path)
-            if matches!(
-                path.extension()
-                    .and_then(|suffix| suffix.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("mp3" | "aac" | "m4a" | "flac" | "wav" | "ogg" | "opus" | "aiff" | "wma")
-            ) =>
+            if path
+                .extension()
+                .and_then(|suffix| suffix.to_str())
+                .is_some_and(|suffix| {
+                    crate::library::AUDIO_EXTENSIONS.contains(&suffix.to_ascii_lowercase().as_str())
+                }) =>
         {
             Icon::Audio
         }

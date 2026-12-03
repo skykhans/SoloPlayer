@@ -59,6 +59,15 @@ impl Player {
         // Opening a window renders its root immediately. Release Player before
         // that first render reads its current frame.
         cx.defer(move |cx| {
+            let should_open = player.read_with(cx, |player, _| {
+                player.mini.is_none()
+                    && player.frame.is_some()
+                    && !player.album_art
+                    && player.slide.is_none()
+            });
+            if !should_open {
+                return;
+            }
             let mini = cx.open_window(
                 WindowOptions {
                     kind: WindowKind::PopUp,
@@ -189,13 +198,23 @@ impl Render for MiniPlayer {
                             tools::start_window_drag(window);
                         }
                     }))
-                    .on_click(cx.listener(|mini, _, window, cx| {
+                    .on_click(cx.listener(|mini, _, _, cx| {
                         if mini.drag_origin.take().is_some() {
-                            let _ = mini.player.update(cx, |player, cx| {
-                                if player.playback.ready {
-                                    player.toggle(window, cx);
-                                }
-                            });
+                            let player = mini.player.clone();
+                            let main_window = player
+                                .read_with(cx, |player, _| player.main_window)
+                                .ok();
+                            if let Some(main_window) = main_window {
+                                cx.defer(move |cx| {
+                                    let _ = main_window.update(cx, |_, window, cx| {
+                                        let _ = player.update(cx, |player, cx| {
+                                            if player.playback.ready {
+                                                player.toggle(window, cx);
+                                            }
+                                        });
+                                    });
+                                });
+                            }
                         }
                     })),
             )

@@ -199,6 +199,10 @@ impl Player {
         let bounds = Bounds::centered(display_id, size(px(680.0), px(580.0)), cx);
         let owner = cx.weak_entity();
         cx.defer(move |cx| {
+            if let Ok(Some(existing)) = owner.read_with(cx, |player, _| player.video_export) {
+                let _ = existing.update(cx, |_, window, _| window.activate_window());
+                return;
+            }
             let window_owner = owner.clone();
             let window = cx.open_window(
                 WindowOptions {
@@ -282,11 +286,14 @@ impl Player {
                 target: String::new(),
                 keep_audio: video.audio_track.is_some(),
                 gif: video.gif,
-                start: format!("{:.3}", video.start),
+                start: format!("{:.3}", (video.start * 1000.0).floor() / 1000.0),
                 end: if video.start + video.length >= video.duration {
                     String::new()
                 } else {
-                    format!("{:.3}", video.start + video.length)
+                    format!(
+                        "{:.3}",
+                        ((video.start + video.length) * 1000.0).floor() / 1000.0
+                    )
                 },
             },
             editing: None,

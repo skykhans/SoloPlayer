@@ -250,7 +250,7 @@ pub(super) fn decode(
     let pixels = image.into_rgba8();
     let (width, height) = pixels.dimensions();
     let mut bgra = pixels.into_raw();
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Ok(VideoFrame {

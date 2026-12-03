@@ -97,8 +97,8 @@ fn movie_hash(path: &Path) -> Option<String> {
     for offset in [0, size - HASH_BLOCK as u64] {
         file.seek(SeekFrom::Start(offset)).ok()?;
         file.read_exact(&mut block).ok()?;
-        for word in block.chunks_exact(8) {
-            hash = hash.wrapping_add(u64::from_le_bytes(word.try_into().unwrap()));
+        for word in block.as_chunks::<8>().0 {
+            hash = hash.wrapping_add(u64::from_le_bytes(*word));
         }
     }
     Some(format!("{hash:016x}"))

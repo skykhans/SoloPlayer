@@ -1563,7 +1563,7 @@ impl Player {
                     Icon::Back,
                     &format!("后退 {} 秒", self.library.seek_backward),
                     Back,
-                    self.playback.duration > 0.0,
+                    self.playback.seekable && self.playback.duration > 0.0,
                 ))
             })
             .child(action_button(
@@ -1579,7 +1579,7 @@ impl Player {
                     Icon::Forward,
                     &format!("前进 {} 秒", self.library.seek_forward),
                     Forward,
-                    self.playback.duration > 0.0,
+                    self.playback.seekable && self.playback.duration > 0.0,
                 ))
             })
             .child(action_button(
@@ -2119,12 +2119,12 @@ impl Render for Player {
                 player.seek(player.timeline_position() + 30.0, cx);
             }))
             .on_action(cx.listener(|player, _: &StepBack, _, cx| {
-                if player.playback.video {
+                if player.playback.video && !player.album_art {
                     player.control(cx, |media| media.step_frame(false));
                 }
             }))
             .on_action(cx.listener(|player, _: &StepForward, _, cx| {
-                if player.playback.video {
+                if player.playback.video && !player.album_art {
                     player.control(cx, |media| media.step_frame(true));
                 }
             }))
@@ -2628,12 +2628,20 @@ fn hover_at(bounds: Bounds<Pixels>, fraction: f64, duration: f64) -> (f64, Pixel
 }
 
 fn slider_fraction(bounds: Bounds<Pixels>, position: Point<Pixels>, vertical: bool) -> f64 {
-    let value = if vertical {
-        (bounds.bottom() - position.y) / bounds.size.height
+    let (offset, length) = if vertical {
+        (bounds.bottom() - position.y, bounds.size.height)
     } else {
-        (position.x - bounds.left()) / bounds.size.width
+        (position.x - bounds.left(), bounds.size.width)
     };
-    f64::from(value.clamp(0.0, 1.0))
+    if length <= px(0.0) {
+        return 0.0;
+    }
+    let value = offset / length;
+    if value.is_finite() {
+        f64::from(value.clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
 }
 
 fn clock(seconds: f64) -> String {
@@ -2647,5 +2655,17 @@ fn clock(seconds: f64) -> String {
         )
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_fraction_handles_zero_bounds_without_nan() {
+        let zero = Bounds::default();
+        assert_eq!(slider_fraction(zero, point(px(10.0), px(10.0)), false), 0.0);
+        assert_eq!(slider_fraction(zero, point(px(10.0), px(10.0)), true), 0.0);
     }
 }

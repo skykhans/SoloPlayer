@@ -236,6 +236,14 @@ impl Player {
                                     player.close_playback_menu(window);
                                     cx.notify();
                                 }
+                                "v" if event.keystroke.modifiers.secondary() => {
+                                    if let Some(input) = &player.speed_input
+                                        && let Some(text) =
+                                            cx.read_from_clipboard().and_then(|item| item.text())
+                                    {
+                                        input.update(cx, |input, cx| input.insert(text.trim(), cx));
+                                    }
+                                }
                                 _ => return,
                             }
                             cx.stop_propagation();

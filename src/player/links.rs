@@ -323,6 +323,7 @@ impl LinkInput {
         self.caret = range.start + text.len();
         self.anchor = self.caret;
         self.marked = None;
+        self.layout = None;
         self.invalid = false;
         cx.notify();
         range.start..self.caret
@@ -388,14 +389,24 @@ impl LinkInput {
 
     fn move_caret(&mut self, position: Point<Pixels>, extend: bool, cx: &mut Context<Self>) {
         self.caret = self.layout.as_ref().map_or(0, |(bounds, line)| {
-            line.closest_index_for_x(position.x - bounds.left())
-                .min(self.text.len())
+            clamp_char_boundary(
+                &self.text,
+                line.closest_index_for_x(position.x - bounds.left()),
+            )
         });
         if !extend {
             self.anchor = self.caret;
         }
         cx.notify();
     }
+}
+
+fn clamp_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn byte_range(text: &str, range: Range<usize>) -> Range<usize> {
@@ -409,7 +420,9 @@ fn byte_range(text: &str, range: Range<usize>) -> Range<usize> {
             })
             .unwrap_or(text.len())
     };
-    byte_offset(range.start)..byte_offset(range.end)
+    let start = byte_offset(range.start.min(range.end));
+    let end = byte_offset(range.start.max(range.end));
+    start..end
 }
 
 impl EntityInputHandler for LinkInput {
@@ -495,9 +508,7 @@ impl EntityInputHandler for LinkInput {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let (bounds, line) = self.layout.as_ref()?;
-        let index = line
-            .index_for_x(position.x - bounds.left())?
-            .min(self.text.len());
+        let index = clamp_char_boundary(&self.text, line.index_for_x(position.x - bounds.left())?);
         Some(self.text[..index].encode_utf16().count())
     }
 }
@@ -566,7 +577,7 @@ impl Render for LinkInput {
                         let scroll = if empty {
                             px(0.0)
                         } else {
-                            let width = bounds.size.width - px(1.0);
+                            let width = (bounds.size.width - px(1.0)).max(px(0.0));
                             input
                                 .scroll
                                 .clamp(caret - width, caret)
@@ -623,5 +634,27 @@ impl Render for LinkInput {
                 .w_full()
                 .h(px(20.0)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn byte_range_handles_reversed_utf16_ranges() {
+        assert_eq!(byte_range("中文abc", 4..1), 3..8);
+    }
+
+    #[test]
+    fn clamp_char_boundary_never_splits_multibyte_chars() {
+        let text = "中文测试";
+        assert_eq!(clamp_char_boundary(text, 0), 0);
+        assert_eq!(clamp_char_boundary(text, 1), 0);
+        assert_eq!(clamp_char_boundary(text, 2), 0);
+        assert_eq!(clamp_char_boundary(text, 3), 3);
+        assert_eq!(clamp_char_boundary(text, 4), 3);
+        assert_eq!(clamp_char_boundary(text, 99), text.len());
     }
 }
