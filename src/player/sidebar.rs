@@ -283,21 +283,21 @@ impl Player {
         let can_go_back = page != HomePage::Overview || !search.is_empty();
         let collapsed = self.home_rail_collapsed;
         let rail_header = div()
-            .h(px(TOOLBAR_HEIGHT))
+            .h(px(60.0))
             .flex_none()
             .flex()
             .items_center()
             .when(collapsed, |this| this.justify_center())
-            .when(!collapsed, |this| this.px_3().gap_2p5())
+            .when(!collapsed, |this| this.px_5().gap_2p5())
             .child(
                 div()
-                    .size(px(26.0))
+                    .size(px(28.0))
                     .rounded_full()
                     .bg(rgb(ACCENT))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::Play.element(STAGE).size(px(13.0))),
+                    .child(Icon::Play.element(STAGE).size(px(14.0))),
             )
             .when(!collapsed, |this| {
                 this.child(
@@ -310,7 +310,7 @@ impl Player {
             });
         let rail_header = make_window_drag_area(rail_header, cx);
         let rail = div()
-            .w(px(if collapsed { 60.0 } else { 180.0 }))
+            .w(px(if collapsed { 64.0 } else { 200.0 }))
             .flex_none()
             .flex()
             .flex_col()
@@ -323,9 +323,9 @@ impl Player {
                     .flex()
                     .flex_1()
                     .flex_col()
-                    .gap_1()
-                    .px_2p5()
-                    .py_2()
+                    .gap_2()
+                    .px_3()
+                    .pt_2()
                     .children(
                         [
                             (HomePage::Overview, Icon::Home, "首页"),
@@ -347,11 +347,11 @@ impl Player {
             )
             .child(
                 div()
-                    .px_2p5()
-                    .pb_3()
+                    .when(collapsed, |this| this.justify_center())
+                    .when(!collapsed, |this| this.px_4())
+                    .pb_4()
                     .pt_2()
                     .flex()
-                    .when(collapsed, |this| this.justify_center())
                     .child(
                         icon_button_with_size(
                             "toggle-home-navigation",
@@ -445,22 +445,29 @@ impl Player {
                 .id("home-overview")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .flex()
+                .flex_col()
                 .px_6()
-                .pb_6()
+                .pb_4()
                 .child(
                     div()
+                        .flex_1()
+                        .min_h_0()
                         .flex()
-                        .flex_wrap()
+                        .items_center()
                         .justify_center()
-                        .gap_5()
-                        .pt_8()
-                        .pb_8()
-                        .children([
-                            home_tile("home-open", Icon::FolderPlay, "打开文件", Open),
-                            home_tile("home-link", Icon::Link, "打开链接", OpenLink),
-                            home_tile("home-photos", Icon::Album, "打开图片", OpenPhotos),
-                        ]),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap_6()
+                                .children([
+                                    home_tile("home-open", Icon::FolderPlay, "打开文件", Open),
+                                    home_tile("home-link", Icon::Link, "打开链接", OpenLink),
+                                    home_tile("home-photos", Icon::Album, "打开图片", OpenPhotos),
+                                ]),
+                        ),
                 )
                 .child(self.home_recent(false, window, cx))
                 .into_any_element(),
@@ -500,10 +507,11 @@ impl Player {
     }
 
     pub(super) fn home_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
-        div()
+        let menu = div()
             .absolute()
             .top(px((TOOLBAR_HEIGHT - 36.0) / 2.0))
             .right(px(WINDOW_CONTROLS_WIDTH))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 icon_button(
                     "home-menu",
@@ -539,26 +547,6 @@ impl Player {
                                 })),
                         )
                         .child(
-                            button("home-menu-releases", ButtonState::Default)
-                                .justify_start()
-                                .child("查看版本发布")
-                                .on_click(cx.listener(|player, _, _, cx| {
-                                    player.home_menu_open = false;
-                                    cx.open_url("https://github.com/skykhans/SoloPlayer/releases");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            button("home-menu-feedback", ButtonState::Default)
-                                .justify_start()
-                                .child("意见反馈")
-                                .on_click(cx.listener(|player, _, _, cx| {
-                                    player.home_menu_open = false;
-                                    cx.open_url("https://github.com/skykhans/SoloPlayer/issues");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
                             button("home-menu-settings", ButtonState::Default)
                                 .justify_start()
                                 .child("设置")
@@ -567,7 +555,29 @@ impl Player {
                                 })),
                         ),
                 )
-            })
+            });
+        if self.home_menu_open {
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|player, _, _, cx| {
+                        player.home_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|player, _, _, cx| {
+                        player.home_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(menu)
+        } else {
+            menu
+        }
     }
 
     fn home_recent(&mut self, full: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -576,10 +586,8 @@ impl Player {
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .when(!full, |this| this.mt_5())
+            .when(full, |this| this.flex_1().min_h_0().gap_3())
+            .when(!full, |this| this.flex_none().gap_2p5())
             .child(
                 div()
                     .flex()
@@ -1067,8 +1075,11 @@ impl Player {
                                     .child(
                                         div()
                                             .w(px(96.0))
+                                            .h(px(54.0))
                                             .flex_none()
-                                            .child(thumbnail(image, &source).h(px(54.0))),
+                                            .rounded_sm()
+                                            .overflow_hidden()
+                                            .child(thumbnail(image, &source).h_full()),
                                     )
                                     .child(div().min_w_0().truncate().child(source.label()))
                                     .on_click(cx.listener(move |player, _, window, cx| {
@@ -1218,7 +1229,7 @@ fn nav_item(
         div()
             .id(id)
             .relative()
-            .h(px(40.0))
+            .h(px(44.0))
             .w_full()
             .rounded_lg()
             .flex()
@@ -1231,7 +1242,7 @@ fn nav_item(
                         .absolute()
                         .left_0()
                         .w(px(3.0))
-                        .h(px(16.0))
+                        .h(px(18.0))
                         .rounded_full()
                         .bg(rgb(ACCENT)),
                 )
@@ -1243,9 +1254,9 @@ fn nav_item(
         div()
             .id(id)
             .relative()
-            .h(px(40.0))
+            .h(px(44.0))
             .w_full()
-            .px_3()
+            .px_3p5()
             .rounded_lg()
             .flex()
             .items_center()
@@ -1264,7 +1275,7 @@ fn nav_item(
                         .absolute()
                         .left_0()
                         .w(px(3.0))
-                        .h(px(16.0))
+                        .h(px(18.0))
                         .rounded_full()
                         .bg(rgb(ACCENT)),
                 )
@@ -1306,8 +1317,8 @@ fn home_tile(
         .flex_col()
         .items_center()
         .justify_center()
-        .w(px(176.0))
-        .h(px(176.0))
+        .w(px(196.0))
+        .h(px(196.0))
         .gap_4()
         .rounded_xl()
         .border_1()
@@ -1318,7 +1329,7 @@ fn home_tile(
         .text_color(rgb(TEXT))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0x212124)).border_color(rgb(0x323236)))
-        .child(icon.element(TEXT).size(px(42.0)))
+        .child(icon.element(TEXT).size(px(46.0)))
         .child(label)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
@@ -1372,7 +1383,8 @@ fn thumbnail(image: Option<Arc<RenderImage>>, source: &Source) -> gpui::Div {
     };
     div()
         .w_full()
-        .h(px(136.0))
+        .h(px(110.0))
+        .overflow_hidden()
         .bg(rgb(0x141416))
         .flex()
         .items_center()

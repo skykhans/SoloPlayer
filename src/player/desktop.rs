@@ -6,33 +6,26 @@ mod windows_desktop {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::{
         Win32::{
-            Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-            Graphics::{
-                Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute},
-                Gdi::{
-                    ClientToScreen, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn,
-                },
+            Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, WPARAM},
+            Graphics::Dwm::{
+                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             System::Registry::{
                 HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
                 RegSetKeyValueW,
             },
             UI::{
-                HiDpi::GetDpiForWindow,
                 Shell::{
                     DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
                     NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
                 },
                 WindowsAndMessaging::{
-                    AppendMenuW, CreatePopupMenu, DestroyMenu, GWL_STYLE, GetClientRect,
-                    GetCursorPos, GetWindowLongW, GetWindowRect, HICON, HTBOTTOM, HTBOTTOMLEFT,
-                    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-                    ICON_SMALL, IsIconic, IsZoomed, MF_STRING, PostMessageW,
-                    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-                    SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                    TrackPopupMenu, WM_APP, WM_CLOSE,
-                    WM_DPICHANGED, WM_GETICON, WM_LBUTTONUP, WM_NCDESTROY, WM_NCHITTEST, WM_NULL,
-                    WM_RBUTTONUP, WM_SIZE, WS_THICKFRAME,
+                    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, ICON_SMALL,
+                    IsIconic, MF_STRING, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
+                    SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD,
+                    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP,
+                    WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
                 },
             },
         },
@@ -54,119 +47,21 @@ mod windows_desktop {
 
     pub(in crate::player) fn configure_window_frame(window: &Window) {
         let hwnd = hwnd(window);
+        let corner = DWMWCP_ROUND;
         unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
                 (&DWMWA_COLOR_NONE as *const u32).cast(),
                 size_of::<u32>() as u32,
             );
-            if SetWindowSubclass(hwnd, Some(frame_message), 0, 0).as_bool() {
-                update_window_region(hwnd);
-            }
         }
-    }
-
-    fn is_resizable_window(hwnd: HWND) -> bool {
-        unsafe {
-            !IsZoomed(hwnd).as_bool()
-                && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0
-        }
-    }
-
-    fn update_window_region(hwnd: HWND) {
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                return;
-            }
-            if !is_resizable_window(hwnd) {
-                SetWindowRgn(hwnd, None, true);
-                return;
-            }
-            let mut outer = RECT::default();
-            let mut client = RECT::default();
-            let mut origin = POINT::default();
-            if GetWindowRect(hwnd, &mut outer).is_err()
-                || GetClientRect(hwnd, &mut client).is_err()
-                || !ClientToScreen(hwnd, &mut origin).as_bool()
-            {
-                return;
-            }
-
-            let left = origin.x - outer.left;
-            let top = origin.y - outer.top;
-            let diameter = (32 * GetDpiForWindow(hwnd) as i32 + 48) / 96;
-            let region = CreateRoundRectRgn(
-                left,
-                top,
-                left + client.right + 1,
-                top + client.bottom + 1,
-                diameter,
-                diameter,
-            );
-            if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
-                let _ = DeleteObject(region.into());
-            }
-        }
-    }
-
-    unsafe extern "system" fn frame_message(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-        id: usize,
-        _: usize,
-    ) -> LRESULT {
-        if msg == WM_NCDESTROY {
-            unsafe {
-                let _ = RemoveWindowSubclass(hwnd, Some(frame_message), id);
-            }
-        }
-        let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-        match msg {
-            WM_SIZE | WM_DPICHANGED => update_window_region(hwnd),
-            WM_NCHITTEST
-                if (result.0 == HTCLIENT as isize || result.0 == HTTOP as isize)
-                    && is_resizable_window(hwnd) =>
-            {
-                return resize_hit_test(hwnd, lparam);
-            }
-            _ => {}
-        }
-        result
-    }
-
-    fn resize_hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
-        let mut point = POINT {
-            x: lparam.0 as i16 as i32,
-            y: (lparam.0 >> 16) as i16 as i32,
-        };
-        let mut client = RECT::default();
-        unsafe {
-            if !ScreenToClient(hwnd, &mut point).as_bool()
-                || GetClientRect(hwnd, &mut client).is_err()
-            {
-                return LRESULT(HTCLIENT as isize);
-            }
-        }
-        // The rounded region clips away the native resize frame.
-        let edge = (6 * unsafe { GetDpiForWindow(hwnd) } as i32 + 48) / 96;
-        let left = point.x < edge;
-        let right = point.x >= client.right - edge;
-        let top = point.y < edge;
-        let bottom = point.y >= client.bottom - edge;
-        LRESULT(match (left, right, top, bottom) {
-            (true, _, true, _) => HTTOPLEFT,
-            (_, true, true, _) => HTTOPRIGHT,
-            (true, _, _, true) => HTBOTTOMLEFT,
-            (_, true, _, true) => HTBOTTOMRIGHT,
-            (true, _, _, _) => HTLEFT,
-            (_, true, _, _) => HTRIGHT,
-            (_, _, true, _) => HTTOP,
-            (_, _, _, true) => HTBOTTOM,
-            _ => HTCLIENT,
-        } as isize)
     }
 
     pub(in crate::player) fn is_minimized(window: &Window) -> bool {

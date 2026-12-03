@@ -155,6 +155,9 @@ pub struct Player {
     thumbnail: Option<(PreviewTime, Arc<RenderImage>)>,
     media_generation: u64,
     playback_menu: Option<menus::PlaybackMenu>,
+    menu_trigger_hovered: Option<menus::PlaybackMenu>,
+    menu_popup_hovered: bool,
+    menu_close_task: Option<gpui::Task<()>>,
     speed_input: Option<gpui::Entity<links::LinkInput>>,
     subtitles: Vec<Track>,
     subtitle_visible: bool,
@@ -266,6 +269,9 @@ impl Player {
             thumbnail: None,
             media_generation: 0,
             playback_menu: None,
+            menu_trigger_hovered: None,
+            menu_popup_hovered: false,
+            menu_close_task: None,
             speed_input: None,
             subtitles: Vec::new(),
             subtitle_visible: true,
@@ -1333,11 +1339,17 @@ impl Player {
         }
     }
 
-    fn finish_slide(&mut self, cx: &mut Context<Self>) {
+    fn finish_slide(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.drag.take() == Some(Slider::Progress)
             && let Some(position) = self.seek_preview.take()
         {
             self.seek(position, cx);
+        }
+        if self.playback_menu.is_some()
+            && self.menu_trigger_hovered.is_none()
+            && !self.menu_popup_hovered
+        {
+            self.schedule_playback_menu_close(window, cx);
         }
     }
 
@@ -1365,14 +1377,14 @@ impl Player {
         let measured = bounds.clone();
         let motion_bounds = bounds.clone();
         let release_bounds = bounds.clone();
-        let moved = cx.listener(move |player, event: &MouseMoveEvent, _, cx| {
+        let moved = cx.listener(move |player, event: &MouseMoveEvent, window, cx| {
             let bounds = motion_bounds.get();
             let value = slider_fraction(bounds, event.position, vertical);
             if player.drag == Some(slider) {
                 if event.dragging() {
                     player.slide(slider, value, cx);
                 } else {
-                    player.finish_slide(cx);
+                    player.finish_slide(window, cx);
                 }
             }
             if slider == Slider::Progress {
@@ -1381,12 +1393,12 @@ impl Player {
                 player.hover_progress(target, cx);
             }
         });
-        let released = cx.listener(move |player, event: &MouseUpEvent, _, cx| {
+        let released = cx.listener(move |player, event: &MouseUpEvent, window, cx| {
             if event.button == MouseButton::Left && player.drag == Some(slider) {
                 let bounds = release_bounds.get();
                 let value = slider_fraction(bounds, event.position, vertical);
                 player.slide(slider, value, cx);
-                player.finish_slide(cx);
+                player.finish_slide(window, cx);
                 if slider == Slider::Progress {
                     let target = bounds
                         .contains(&event.position)
@@ -1395,9 +1407,9 @@ impl Player {
                 }
             }
         });
-        let exited = cx.listener(move |player, event: &MouseExitEvent, _, cx| {
+        let exited = cx.listener(move |player, event: &MouseExitEvent, window, cx| {
             if event.pressed_button != Some(MouseButton::Left) && player.drag == Some(slider) {
-                player.finish_slide(cx);
+                player.finish_slide(window, cx);
             }
             if slider == Slider::Progress && player.drag != Some(slider) {
                 player.hover_progress(None, cx);
@@ -1909,7 +1921,14 @@ impl Render for Player {
                                             });
                                         }));
                                 }
-                                2 if !window.is_fullscreen() => tools::toggle_maximized(window),
+                                2 => {
+                                    if window.is_fullscreen() {
+                                        player.fullscreen_controls_until = None;
+                                        window.toggle_fullscreen();
+                                    } else {
+                                        tools::toggle_maximized(window);
+                                    }
+                                }
                                 _ => {}
                             }
                         })),

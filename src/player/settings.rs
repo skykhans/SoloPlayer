@@ -264,6 +264,10 @@ impl Player {
             .bg(rgba(0x000000ad))
             .key_context("Settings")
             .track_focus(&settings.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|player, _, window, cx| player.close_settings(window, cx)),
+            )
             .on_key_down(cx.listener(|player, event: &KeyDownEvent, window, cx| {
                 if let Some(id) = player
                     .settings
@@ -289,6 +293,7 @@ impl Player {
                     .flex()
                     .overflow_hidden()
                     .text_color(rgb(TEXT))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w(px(132.0))

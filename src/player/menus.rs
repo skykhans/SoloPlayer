@@ -34,6 +34,9 @@ const PICTURE_RATIOS: [(AspectRatio, &str); 6] = [
 
 impl Player {
     pub(super) fn close_playback_menu(&mut self, window: &mut Window) -> bool {
+        self.menu_close_task = None;
+        self.menu_popup_hovered = false;
+        self.menu_trigger_hovered = None;
         if self.speed_input.take().is_some() {
             self.focus.focus(window);
         }
@@ -52,6 +55,45 @@ impl Player {
             self.playback_menu = Some(menu);
         }
         cx.notify();
+    }
+
+    fn open_playback_menu(
+        &mut self,
+        menu: PlaybackMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu_close_task = None;
+        if self.playback_menu != Some(menu) {
+            if self.speed_input.take().is_some() {
+                self.focus.focus(window);
+            }
+            self.menu_popup_hovered = false;
+            self.playback_menu = Some(menu);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn schedule_playback_menu_close(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.playback_menu.is_none() {
+            return;
+        }
+        self.menu_close_task = Some(cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let _ = view.update_in(cx, |player, window, cx| {
+                if player.menu_trigger_hovered.is_none()
+                    && !player.menu_popup_hovered
+                    && player.drag.is_none()
+                    && player.speed_input.is_none()
+                    && player.dialog_open == 0
+                    && player.close_playback_menu(window)
+                {
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn playback_menu_button(
@@ -89,8 +131,21 @@ impl Player {
             ),
         };
         let trigger = trigger.when(enabled, |this| {
-            this.on_click(cx.listener(move |player, _, window, cx| {
-                player.toggle_playback_menu(menu, window, cx);
+            this.on_hover(cx.listener(move |player, hovered: &bool, window, cx| {
+                if *hovered {
+                    player.menu_trigger_hovered = Some(menu);
+                    player.open_playback_menu(menu, window, cx);
+                } else if player.menu_trigger_hovered == Some(menu) {
+                    player.menu_trigger_hovered = None;
+                    player.schedule_playback_menu_close(window, cx);
+                }
+            }))
+            .on_click(cx.listener(move |player, _, window, cx| {
+                if menu == PlaybackMenu::Volume {
+                    player.mute(cx);
+                } else {
+                    player.open_playback_menu(menu, window, cx);
+                }
             }))
         });
         if enabled && self.playback_menu == Some(menu) && menu.button_popup_width().is_some() {
@@ -203,6 +258,14 @@ impl Player {
             .flex_none()
             .w(width)
             .occlude()
+            .on_hover(cx.listener(|player, hovered: &bool, window, cx| {
+                player.menu_popup_hovered = *hovered;
+                if *hovered {
+                    player.menu_close_task = None;
+                } else {
+                    player.schedule_playback_menu_close(window, cx);
+                }
+            }))
             .when(menu == PlaybackMenu::Subtitles, |this| {
                 this.overflow_hidden()
             })
