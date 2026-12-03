@@ -99,7 +99,7 @@ const SURFACE: u32 = 0x181819;
 const STAGE: u32 = 0x09090a;
 const BORDER: u32 = 0x2c2b2b;
 const SELECTED: u32 = 0x35291f;
-const SPEEDS: [f64; 10] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0, 8.0];
+const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const PREVIEW_WIDTH: f32 = 192.0;
 const TOOLBAR_HEIGHT: f32 = 50.0;
 const WINDOW_BUTTON_SIZE: f32 = 32.0;
@@ -164,7 +164,6 @@ pub struct Player {
     menu_trigger_hovered: Option<menus::PlaybackMenu>,
     menu_popup_hovered: bool,
     menu_close_task: Option<gpui::Task<()>>,
-    speed_input: Option<gpui::Entity<links::LinkInput>>,
     subtitles: Vec<Track>,
     subtitle_visible: bool,
     subtitle_page: SubtitlePage,
@@ -246,7 +245,7 @@ impl Player {
         let library_path = library_path.filter(|_| library.is_ok());
         let mut library = library.unwrap_or_default();
         let saved_library = library.clone();
-        if !(0.25..=8.0).contains(&library.speed) {
+        if !(0.25..=2.0).contains(&library.speed) {
             library.speed = 1.0;
         }
         let mut player = Self {
@@ -282,7 +281,6 @@ impl Player {
             menu_trigger_hovered: None,
             menu_popup_hovered: false,
             menu_close_task: None,
-            speed_input: None,
             subtitles: Vec::new(),
             subtitle_visible: true,
             subtitle_page: SubtitlePage::Tracks,
@@ -709,11 +707,23 @@ impl Player {
             cx.notify();
             return;
         }
+        #[cfg(target_os = "windows")]
+        let proxy = desktop::system_http_proxy();
+        #[cfg(not(target_os = "windows"))]
+        let proxy: Option<String> = None;
         let result = self
             .engine
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|engine| Media::open(engine.clone(), &source, &self.library, start));
+            .and_then(|engine| {
+                Media::open_with_proxy(
+                    engine.clone(),
+                    &source,
+                    &self.library,
+                    start,
+                    proxy.as_deref(),
+                )
+            });
         self.error = match result {
             Ok(media) => {
                 self.media = Some(media);
@@ -1076,6 +1086,7 @@ impl Player {
             && let Some(media) = &mut self.media
         {
             self.error = media.rotate(offset).err();
+            self.redraw = true;
             self.hover_progress(None, cx);
             cx.notify();
         }
@@ -1981,13 +1992,17 @@ impl Player {
             .ml_auto()
             .gap_x_1()
             .child(menu_buttons)
-            .child(action_button(
-                "playback-settings",
-                Icon::Settings,
-                "设置",
-                OpenSettings,
-                ButtonState::Transparent,
-            ))
+            .child(
+                icon_button(
+                    "playback-settings",
+                    Icon::Settings,
+                    "设置",
+                    ButtonState::Transparent,
+                )
+                .on_click(cx.listener(|player, _, window, cx| {
+                    player.open_settings(window, cx);
+                })),
+            )
             .child(action_button(
                 "fullscreen",
                 if fullscreen {
@@ -2202,7 +2217,8 @@ impl Render for Player {
                                     }),
                             )
                             .child(
-                                button("error-back-home", ButtonState::Default)
+                                styled_button("error-back-home", ButtonState::Default)
+                                    .h(px(36.0))
                                     .px_4()
                                     .child("返回首页")
                                     .on_click(cx.listener(|player, _, window, cx| {
@@ -2359,25 +2375,10 @@ impl Render for Player {
                             ) -> gpui::Div {
                                 div()
                                     .p_1()
-                                    .rounded_full()
+                                    .rounded_lg()
                                     .bg(gpui::rgba(0x141416b0))
                                     .occlude()
-                                    .child(
-                                        icon_button_with_size(
-                                            id,
-                                            icon,
-                                            label,
-                                            enabled,
-                                            px(24.0),
-                                        )
-                                        .size(px(40.0))
-                                        .rounded_full()
-                                        .when(enabled, |this| {
-                                            this.on_click(move |_, window, cx| {
-                                                window.dispatch_action(action.boxed_clone(), cx)
-                                            })
-                                        }),
-                                    )
+                                    .child(action_button(id, icon, label, action, enabled))
                             }
                             div()
                                 .flex()
@@ -3026,6 +3027,21 @@ fn button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::
                 .hover(|style| style.bg(rgb(0xffce95))),
             ButtonState::Disabled => this.cursor_default(),
         })
+}
+
+fn styled_button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::Div> {
+    let btn = button(id, state).h(px(30.0)).px_2p5().border_1();
+    match state {
+        ButtonState::Default => btn
+            .border_color(rgb(0x3a393c))
+            .bg(rgb(0x2a292c))
+            .hover(|style| style.bg(rgb(0x38373b)).border_color(rgb(0x4e4d52))),
+        ButtonState::Selected => btn.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)),
+        ButtonState::Disabled => btn
+            .border_color(gpui::rgba(0xffffff10))
+            .bg(gpui::rgba(0xffffff05)),
+        _ => btn.border_color(gpui::rgba(0x00000000)),
+    }
 }
 
 struct Tooltip(SharedString);

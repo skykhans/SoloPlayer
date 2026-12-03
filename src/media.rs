@@ -224,6 +224,16 @@ impl Media {
         preferences: &crate::library::Library,
         start: f64,
     ) -> Result<Self> {
+        Self::open_with_proxy(api, source, preferences, start, None)
+    }
+
+    pub fn open_with_proxy(
+        api: Arc<Mpv>,
+        source: &crate::library::Source,
+        preferences: &crate::library::Library,
+        start: f64,
+        http_proxy: Option<&str>,
+    ) -> Result<Self> {
         match source {
             crate::library::Source::File(path) => Self::load(
                 api,
@@ -231,10 +241,16 @@ impl Media {
                 Some(preferences),
                 start,
                 c"15",
+                None,
             ),
-            crate::library::Source::Remote(url) => {
-                Self::load(api, url.as_str(), Some(preferences), start, c"15")
-            }
+            crate::library::Source::Remote(url) => Self::load(
+                api,
+                url.as_str(),
+                Some(preferences),
+                start,
+                c"10",
+                http_proxy,
+            ),
             crate::library::Source::Torrent(..) | crate::library::Source::Ed2k(..) => {
                 unreachable!("P2P source must resolve before playback")
             }
@@ -247,11 +263,11 @@ impl Media {
         preferences: &crate::library::Library,
         start: f64,
     ) -> Result<Self> {
-        Self::load(api, url.as_str(), Some(preferences), start, c"60")
+        Self::load(api, url.as_str(), Some(preferences), start, c"60", None)
     }
 
     pub fn open_preview(api: Arc<Mpv>, path: &Path) -> Result<Self> {
-        Self::load(api, &Self::file_location(path)?, None, 0.0, c"15")
+        Self::load(api, &Self::file_location(path)?, None, 0.0, c"15", None)
     }
 
     fn file_location(path: &Path) -> Result<String> {
@@ -268,6 +284,7 @@ impl Media {
         preferences: Option<&crate::library::Library>,
         start: f64,
         network_timeout: &CStr,
+        http_proxy: Option<&str>,
     ) -> Result<Self> {
         let mut media = Self::create(api)?;
         let options = [
@@ -281,6 +298,10 @@ impl Media {
             (c"sub-auto-exts", c"srt,ass,vtt"),
             (c"tls-verify", c"yes"),
             (c"network-timeout", network_timeout),
+            (c"ytdl", c"no"),
+            (c"cache", c"yes"),
+            (c"demuxer-max-bytes", c"64MiB"),
+            (c"user-agent", c"Mozilla/5.0"),
         ];
         let preview_options = [
             (c"pause", c"yes"),
@@ -300,6 +321,11 @@ impl Media {
                 }))
         {
             media.set_option(name, value)?;
+        }
+        if let Some(proxy) = http_proxy
+            && let Ok(proxy) = CString::new(proxy)
+        {
+            media.set_option(c"http-proxy", &proxy)?;
         }
         if start > 0.0 {
             media.set_option(c"start", &CString::new(start.to_string()).unwrap())?;
@@ -600,18 +626,17 @@ impl Media {
                 "eq=brightness={brightness}:contrast={contrast}:saturation={saturation}"
             ));
         }
-        let filter = if filters.is_empty() {
-            String::new()
+        if filters.is_empty() {
+            self.command([c"vf".as_ptr(), c"clr".as_ptr(), c"".as_ptr(), ptr::null()])
         } else {
-            format!("lavfi=[{}]", filters.join(","))
-        };
-        let filter = CString::new(filter).expect("video filters");
-        self.command([
-            c"vf".as_ptr(),
-            c"set".as_ptr(),
-            filter.as_ptr(),
-            ptr::null(),
-        ])
+            let filter = CString::new(format!("lavfi=[{}]", filters.join(","))).expect("video filters");
+            self.command([
+                c"vf".as_ptr(),
+                c"set".as_ptr(),
+                filter.as_ptr(),
+                ptr::null(),
+            ])
+        }
     }
 
     pub fn add_subtitle(&self, location: &str, title: &str) -> Result<()> {

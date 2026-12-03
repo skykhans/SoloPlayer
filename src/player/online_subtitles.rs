@@ -92,9 +92,7 @@ impl Player {
             .flex_col()
             .gap_2()
             .child(
-                button("online-subtitles", enabled.into())
-                    .border_1()
-                    .border_color(rgb(BORDER))
+                styled_button("online-subtitles", enabled.into())
                     .gap_2()
                     .child(Icon::Search.element(TEXT).size(px(16.0)))
                     .child("搜索当前媒体")

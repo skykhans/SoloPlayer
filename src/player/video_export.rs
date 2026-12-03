@@ -577,7 +577,7 @@ impl VideoExportWindow {
                         (true, false) => ButtonState::Default,
                         (false, false) => ButtonState::Disabled,
                     };
-                    button((id, index), state)
+                    styled_button((id, index), state)
                         .h(px(32.0))
                         .child(text.into())
                         .when(self.enabled(), |this| {
@@ -777,7 +777,7 @@ impl Render for VideoExportWindow {
                                             .items_center()
                                             .gap_1()
                                             .child(
-                                                button("range-full", ButtonState::Default)
+                                                styled_button("range-full", ButtonState::Default)
                                                     .h(px(24.0))
                                                     .px_2()
                                                     .text_xs()
@@ -788,7 +788,7 @@ impl Render for VideoExportWindow {
                                                     })),
                                             )
                                             .children([15.0, 30.0, 60.0].into_iter().map(|secs| {
-                                                button(
+                                                styled_button(
                                                     ("range-preset", secs as u64),
                                                     ButtonState::Default,
                                                 )
@@ -873,7 +873,7 @@ impl Render for VideoExportWindow {
                                     .gap_2()
                                     .child(div().text_xs().text_color(rgb(MUTED)).child("起点"))
                                     .child(
-                                        button("start-minus", ButtonState::Default)
+                                        styled_button("start-minus", ButtonState::Default)
                                             .h(px(26.0))
                                             .px_2()
                                             .text_xs()
@@ -885,7 +885,7 @@ impl Render for VideoExportWindow {
                                     )
                                     .child(self.numeric(Field::Start, &settings.start, "起点", cx))
                                     .child(
-                                        button("start-plus", ButtonState::Default)
+                                        styled_button("start-plus", ButtonState::Default)
                                             .h(px(26.0))
                                             .px_2()
                                             .text_xs()
@@ -898,7 +898,7 @@ impl Render for VideoExportWindow {
                                     .child(div().mx_1().text_color(rgb(MUTED)).child("→"))
                                     .child(div().text_xs().text_color(rgb(MUTED)).child("终点"))
                                     .child(
-                                        button("end-minus", ButtonState::Default)
+                                        styled_button("end-minus", ButtonState::Default)
                                             .h(px(26.0))
                                             .px_2()
                                             .text_xs()
@@ -910,7 +910,7 @@ impl Render for VideoExportWindow {
                                     )
                                     .child(self.numeric(Field::End, &settings.end, "到末尾", cx))
                                     .child(
-                                        button("end-plus", ButtonState::Default)
+                                        styled_button("end-plus", ButtonState::Default)
                                             .h(px(26.0))
                                             .px_2()
                                             .text_xs()
@@ -1096,14 +1096,16 @@ impl Render for VideoExportWindow {
                                 .on_click(move |_, _, cx| cx.open_with_system(&file)),
                         )
                         .child(
-                            button("reveal-export", ButtonState::Default)
+                            styled_button("reveal-export", ButtonState::Default)
+                                .h(px(36.0))
+                                .px_4()
                                 .child("打开所在文件夹")
                                 .on_click(move |_, _, cx| cx.reveal_path(&location)),
                         )
                     })
                     .when(active, |this| {
                         this.child(
-                            button("cancel", (!cancelling).into())
+                            styled_button("cancel", (!cancelling).into())
                                 .h(px(36.0))
                                 .px_4()
                                 .gap_1p5()

@@ -57,26 +57,35 @@ impl Player {
     }
 
     fn show_settings(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_none() {
-            self.close_playback_menu(window);
-            self.home_menu_open = false;
-            let focus = cx.focus_handle();
-            focus.focus(window);
-            let status = desktop::starts_on_login();
-            self.settings = Some(Settings {
-                page,
-                focus,
-                start_on_login: status.as_ref().ok().copied(),
-                error: status
-                    .err()
-                    .map(|error| format!("无法读取开机自启状态 · {error}")),
-                cache_bytes: 0,
-                shortcut_group: 0,
-                editing_shortcut: None,
-                shortcut_error: None,
-            });
+        self.close_playback_menu(window);
+        self.close_context_menu();
+        self.home_menu_open = false;
+        self.media_info = None;
+        self.links = None;
+        if let Some(settings) = self.settings.as_mut() {
+            settings.page = page;
+            settings.editing_shortcut = None;
+            settings.shortcut_error = None;
+            settings.focus.focus(window);
             cx.notify();
+            return;
         }
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let status = desktop::starts_on_login();
+        self.settings = Some(Settings {
+            page,
+            focus,
+            start_on_login: status.as_ref().ok().copied(),
+            error: status
+                .err()
+                .map(|error| format!("无法读取开机自启状态 · {error}")),
+            cache_bytes: 0,
+            shortcut_group: 0,
+            editing_shortcut: None,
+            shortcut_error: None,
+        });
+        cx.notify();
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,16 +207,32 @@ impl Player {
             .flex_col()
             .gap_4()
             .child(
-                section("快捷键分组").child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .children(GROUPS.into_iter().enumerate().map(|(index, title)| {
-                            settings_button(
-                                ("shortcut-group", index),
-                                ButtonState::selected(index == settings.shortcut_group),
-                            )
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_5()
+                    .border_b_1()
+                    .border_color(gpui::rgba(0xffffff14))
+                    .children(GROUPS.into_iter().enumerate().map(|(index, title)| {
+                        let active = index == settings.shortcut_group;
+                        div()
+                            .id(("shortcut-group", index))
+                            .pb_2()
+                            .border_b_2()
+                            .border_color(if active {
+                                rgb(ACCENT).into()
+                            } else {
+                                gpui::rgba(0x00000000)
+                            })
+                            .text_sm()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active { TEXT } else { MUTED }))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(TEXT)))
                             .child(title)
                             .on_click(cx.listener(move |player, _, _, cx| {
                                 let settings = player.settings.as_mut().unwrap();
@@ -216,8 +241,7 @@ impl Player {
                                 settings.shortcut_error = None;
                                 cx.notify();
                             }))
-                        })),
-                ),
+                    })),
             )
             .when_some(settings.shortcut_error.as_ref(), |this, error| {
                 this.child(
@@ -326,8 +350,8 @@ impl Player {
             }))
             .child(
                 div()
-                    .w(px(672.0))
-                    .h(px(446.0))
+                    .w(px(736.0))
+                    .h(px(470.0))
                     .max_w_full()
                     .max_h_full()
                     .flex()
@@ -866,29 +890,18 @@ impl Player {
             .flex_col()
             .gap_6()
             .child(
-                section("快进与快退")
-                    .child(choices(
-                        cx,
-                        "快进步长",
-                        self.library.seek_forward,
-                        steps.clone(),
-                        true,
-                        |player, seconds, _, _| {
-                            player.library.seek_forward = seconds;
-                            player.save_library();
-                        },
-                    ))
-                    .child(choices(
-                        cx,
-                        "快退步长",
-                        self.library.seek_backward,
-                        steps,
-                        true,
-                        |player, seconds, _, _| {
-                            player.library.seek_backward = seconds;
-                            player.save_library();
-                        },
-                    )),
+                section("快进与快退").child(choices(
+                    cx,
+                    "快进/快退步长",
+                    self.library.seek_forward,
+                    steps,
+                    true,
+                    |player, seconds, _, _| {
+                        player.library.seek_forward = seconds;
+                        player.library.seek_backward = seconds;
+                        player.save_library();
+                    },
+                )),
             )
             .child(
                 section("播放进度")
@@ -1129,18 +1142,7 @@ fn section(label: &'static str) -> gpui::Div {
 }
 
 fn settings_button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::Div> {
-    let btn = button(id, state).h(px(32.0)).px_3().border_1();
-    match state {
-        ButtonState::Default => btn
-            .border_color(rgb(0x3a393c))
-            .bg(rgb(0x2a292c))
-            .hover(|style| style.bg(rgb(0x38373b)).border_color(rgb(0x4e4d52))),
-        ButtonState::Selected => btn.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)),
-        ButtonState::Disabled => btn
-            .border_color(gpui::rgba(0xffffff10))
-            .bg(gpui::rgba(0xffffff05)),
-        _ => btn.border_color(gpui::rgba(0x00000000)),
-    }
+    styled_button(id, state)
 }
 
 fn option(
@@ -1194,30 +1196,31 @@ fn choices<T: Copy + 'static>(
 ) -> gpui::Div {
     div()
         .flex()
-        .flex_wrap()
         .items_center()
         .gap_2()
-        .child(div().w(px(136.0)).text_sm().child(label))
-        .children(
-            values
-                .into_iter()
-                .enumerate()
-                .map(|(index, (value, text))| {
-                    let is_selected = selected == value;
-                    let state = if is_selected {
-                        ButtonState::Selected
-                    } else {
-                        enabled.into()
-                    };
-                    settings_button((label, index), state).child(text.into()).when(
-                        enabled && !is_selected,
-                        |this| {
-                            this.on_click(cx.listener(move |player, _, window, cx| {
-                                apply(player, value, window, cx);
-                                cx.notify();
-                            }))
-                        },
-                    )
-                }),
+        .child(div().w(px(96.0)).flex_none().text_sm().child(label))
+        .child(
+            div().flex_1().min_w_0().flex().flex_wrap().gap_1p5().children(
+                values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (value, text))| {
+                        let is_selected = selected == value;
+                        let state = if is_selected {
+                            ButtonState::Selected
+                        } else {
+                            enabled.into()
+                        };
+                        settings_button((label, index), state).child(text.into()).when(
+                            enabled && !is_selected,
+                            |this| {
+                                this.on_click(cx.listener(move |player, _, window, cx| {
+                                    apply(player, value, window, cx);
+                                    cx.notify();
+                                }))
+                            },
+                        )
+                    }),
+            ),
         )
 }

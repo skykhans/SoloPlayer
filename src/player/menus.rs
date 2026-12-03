@@ -1,4 +1,4 @@
-use gpui::{AvailableSpace, KeyDownEvent, relative};
+use gpui::{AvailableSpace, relative};
 
 use super::*;
 
@@ -33,13 +33,10 @@ const PICTURE_RATIOS: [(AspectRatio, &str); 6] = [
 ];
 
 impl Player {
-    pub(super) fn close_playback_menu(&mut self, window: &mut Window) -> bool {
+    pub(super) fn close_playback_menu(&mut self, _window: &mut Window) -> bool {
         self.menu_close_task = None;
         self.menu_popup_hovered = false;
         self.menu_trigger_hovered = None;
-        if self.speed_input.take().is_some() {
-            self.focus.focus(window);
-        }
         self.playback_menu.take().is_some()
     }
 
@@ -60,14 +57,11 @@ impl Player {
     fn open_playback_menu(
         &mut self,
         menu: PlaybackMenu,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.menu_close_task = None;
         if self.playback_menu != Some(menu) {
-            if self.speed_input.take().is_some() {
-                self.focus.focus(window);
-            }
             self.menu_popup_hovered = false;
             self.playback_menu = Some(menu);
             cx.notify();
@@ -86,7 +80,6 @@ impl Player {
                 if player.menu_trigger_hovered.is_none()
                     && !player.menu_popup_hovered
                     && player.drag.is_none()
-                    && player.speed_input.is_none()
                     && player.dialog_open == 0
                     && player.close_playback_menu(window)
                 {
@@ -196,7 +189,7 @@ impl Player {
             move |bounds, window, cx| {
                 // The timeline stays above the controls, even when the buttons wrap.
                 let bottom = timeline_top.get() - PLAYBACK_MENU_GAP;
-                let max_height = (stage_height - px(134.0)).max(px(168.0)).min(bottom);
+                let max_height = (stage_height - px(92.0)).max(px(168.0)).min(bottom);
                 let mut popup = menu_element
                     .max_h(max_height)
                     .when(menu == PlaybackMenu::Subtitles, |this| {
@@ -271,8 +264,8 @@ impl Player {
             })
             .rounded_lg()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(gpui::rgba(0x202022f8))
+            .border_color(gpui::rgba(0xffffff1a))
+            .bg(gpui::rgba(0x141416b0))
             .text_color(rgb(TEXT))
             .font_weight(FontWeight::NORMAL)
             .text_sm()
@@ -285,80 +278,19 @@ impl Player {
             .flex()
             .flex_col()
             .gap_1()
-            .when_some(self.speed_input.clone(), |this, input| {
-                this.child(
-                    div()
-                        .key_context("HomeSearch")
-                        .on_key_down(cx.listener(|player, event: &KeyDownEvent, window, cx| {
-                            match event.keystroke.key.as_str() {
-                                "enter" => player.apply_custom_speed(window, cx),
-                                "escape" => {
-                                    player.close_playback_menu(window);
-                                    cx.notify();
-                                }
-                                "v" if event.keystroke.modifiers.secondary() => {
-                                    if let Some(input) = &player.speed_input
-                                        && let Some(text) =
-                                            cx.read_from_clipboard().and_then(|item| item.text())
-                                    {
-                                        input.update(cx, |input, cx| input.insert(text.trim(), cx));
-                                    }
-                                }
-                                _ => return,
-                            }
-                            cx.stop_propagation();
-                        }))
-                        .child(input),
+            .children(SPEEDS.iter().copied().enumerate().map(|(index, speed)| {
+                button(
+                    ("speed-choice", index),
+                    ButtonState::selected(speed == self.library.speed),
                 )
-                .child(
-                    button("apply-speed", ButtonState::Primary)
-                        .child("应用倍速")
-                        .on_click(cx.listener(|player, _, window, cx| {
-                            player.apply_custom_speed(window, cx)
-                        })),
-                )
-            })
-            .when(self.speed_input.is_none(), |this| {
-                this.child(
-                    button("custom-speed", ButtonState::Default)
-                        .justify_start()
-                        .child("自定义倍速")
-                        .on_click(cx.listener(|player, _, window, cx| {
-                            let focus = cx.focus_handle();
-                            let input = cx.new(|_| links::LinkInput::new(focus.clone(), "0.25–8"));
-                            focus.focus(window);
-                            player.speed_input = Some(input);
-                            cx.notify();
-                        })),
-                )
-                .children(SPEEDS.iter().copied().enumerate().map(|(index, speed)| {
-                    button(
-                        ("speed-choice", index),
-                        ButtonState::selected(speed == self.library.speed),
-                    )
-                    .justify_start()
-                    .child(format!("{speed}×"))
-                    .on_click(cx.listener(move |player, _, window, cx| {
-                        player.change_speed(speed, cx);
-                        player.close_playback_menu(window);
-                        cx.notify();
-                    }))
+                .justify_start()
+                .child(format!("{speed}×"))
+                .on_click(cx.listener(move |player, _, window, cx| {
+                    player.change_speed(speed, cx);
+                    player.close_playback_menu(window);
+                    cx.notify();
                 }))
-            })
-    }
-
-    fn apply_custom_speed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = &self.speed_input else {
-            return;
-        };
-        let speed = input.read(cx).text.trim().parse::<f64>().ok();
-        if let Some(speed) = speed.filter(|speed| (0.25..=8.0).contains(speed)) {
-            self.change_speed(speed, cx);
-            self.close_playback_menu(window);
-            cx.notify();
-        } else {
-            input.update(cx, |input, cx| input.mark_invalid(cx));
-        }
+            }))
     }
 
     pub(super) fn set_aspect_ratio(
@@ -387,9 +319,12 @@ impl Player {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("画面比例"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("画面"))
                     .child(
-                        button("reset-picture", ButtonState::Default)
+                        styled_button("reset-picture", ButtonState::Default)
+                            .h(px(28.0))
+                            .gap_1()
+                            .child(Icon::Replay.element(TEXT).size(px(14.0)))
                             .child("恢复默认")
                             .on_click(cx.listener(|player, _, window, cx| {
                                 player.change_picture(cx, |picture| *picture = Picture::default());
@@ -405,7 +340,7 @@ impl Player {
                         .into_iter()
                         .enumerate()
                         .map(|(index, (ratio, label))| {
-                            button(
+                            styled_button(
                                 ("quick-aspect", index),
                                 ButtonState::selected(self.library.aspect_ratio == ratio),
                             )
@@ -422,11 +357,11 @@ impl Player {
                 this.child(
                     div()
                         .flex()
-                        .flex_wrap()
                         .items_center()
                         .gap_1()
+                        .child(div().w(px(40.0)).text_sm().text_color(rgb(TEXT)).child("尺寸"))
                         .child(
-                            button(
+                            styled_button(
                                 "window-scale-fit",
                                 ButtonState::selected(!self.actual_size),
                             )
@@ -440,7 +375,7 @@ impl Player {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(index, (scale, label))| {
-                                    button(
+                                    styled_button(
                                         ("window-scale", index),
                                         ButtonState::selected(
                                             self.actual_size && (scale - 1.0).abs() < f32::EPSILON,
@@ -453,16 +388,23 @@ impl Player {
                                         },
                                     ))
                                 }),
-                        )
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w(px(40.0)).text_sm().text_color(rgb(TEXT)).child("缩放"))
                         .child(
-                            button("zoom-out", ButtonState::Default)
+                            styled_button("zoom-out", ButtonState::Default)
                                 .child("缩小")
                                 .on_click(cx.listener(|player, _, _, cx| {
                                     player.set_picture_zoom(player.picture_zoom - 0.1, cx);
                                 })),
                         )
                         .child(
-                            button(
+                            styled_button(
                                 "zoom-reset",
                                 ButtonState::selected((self.picture_zoom - 1.0).abs() > 0.001),
                             )
@@ -472,7 +414,7 @@ impl Player {
                             })),
                         )
                         .child(
-                            button("zoom-in", ButtonState::Default)
+                            styled_button("zoom-in", ButtonState::Default)
                                 .child("放大")
                                 .on_click(cx.listener(|player, _, _, cx| {
                                     player.set_picture_zoom(player.picture_zoom + 0.1, cx);
@@ -484,31 +426,58 @@ impl Player {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .children(self.rotation_buttons())
+                        .child(action_button(
+                            "rotate-right",
+                            Icon::RotateRight,
+                            "向右旋转 90° · R",
+                            RotateRight,
+                            video,
+                        ))
+                        .child(action_button(
+                            "rotate-left",
+                            Icon::RotateLeft,
+                            "向左旋转 90° · Shift+R",
+                            RotateLeft,
+                            video,
+                        ))
                         .children(
                             [
-                                (true, "水平翻转", picture.flip_horizontal),
-                                (false, "垂直翻转", picture.flip_vertical),
+                                (
+                                    true,
+                                    Icon::FlipHorizontal,
+                                    "水平翻转",
+                                    picture.flip_horizontal,
+                                ),
+                                (false, Icon::FlipVertical, "垂直翻转", picture.flip_vertical),
                             ]
                             .into_iter()
                             .enumerate()
-                            .map(
-                                |(index, (horizontal, label, selected))| {
-                                    button(("picture-flip", index), ButtonState::selected(selected))
-                                        .child(label)
-                                        .on_click(cx.listener(move |player, _, _, cx| {
-                                            player.change_picture(cx, |picture| {
-                                                let flipped = if horizontal {
-                                                    &mut picture.flip_horizontal
-                                                } else {
-                                                    &mut picture.flip_vertical
-                                                };
-                                                *flipped = !*flipped;
-                                            });
-                                        }))
-                                },
-                            ),
-                        ),
+                            .map(|(index, (horizontal, icon, label, selected))| {
+                                icon_button(
+                                    ("picture-flip", index),
+                                    icon,
+                                    label,
+                                    ButtonState::selected(selected),
+                                )
+                                .on_click(cx.listener(move |player, _, _, cx| {
+                                    player.change_picture(cx, |picture| {
+                                        let flipped = if horizontal {
+                                            &mut picture.flip_horizontal
+                                        } else {
+                                            &mut picture.flip_vertical
+                                        };
+                                        *flipped = !*flipped;
+                                    });
+                                }))
+                            }),
+                        )
+                        .child(action_button(
+                            "reset-rotation",
+                            Icon::ResetRotation,
+                            "恢复方向",
+                            ResetRotation,
+                            video,
+                        )),
                 )
                 .children(
                     [
@@ -528,7 +497,7 @@ impl Player {
                     }),
                 )
                 .child(
-                    button("enhance-picture", ButtonState::selected(picture.enhanced))
+                    styled_button("enhance-picture", ButtonState::selected(picture.enhanced))
                         .justify_start()
                         .child(if picture.enhanced {
                             "画质增强 · 开"

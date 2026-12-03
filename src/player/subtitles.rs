@@ -78,10 +78,8 @@ impl Player {
                     )
                     .when(has_subtitle, |this| {
                         this.child(
-                            button("subtitle-visibility", ButtonState::Default)
+                            styled_button("subtitle-visibility", ButtonState::Default)
                                 .h(px(30.0))
-                                .border_1()
-                                .border_color(rgb(BORDER))
                                 .gap_1()
                                 .child(
                                     if self.subtitle_visible {
@@ -218,7 +216,7 @@ impl Player {
                     .border_color(rgb(BORDER))
                     .pt_2()
                     .child(
-                        button("add-subtitle", can_import.into())
+                        styled_button("add-subtitle", can_import.into())
                             .h(px(32.0))
                             .gap_1()
                             .child(Icon::Folder.element(MUTED).size(px(16.0)))
@@ -230,7 +228,7 @@ impl Player {
                             }),
                     )
                     .child(
-                        button("paste-subtitle", can_import.into())
+                        styled_button("paste-subtitle", can_import.into())
                             .h(px(32.0))
                             .gap_1()
                             .child(Icon::Link.element(MUTED).size(px(16.0)))

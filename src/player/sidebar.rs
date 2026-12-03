@@ -843,10 +843,31 @@ impl Player {
                             .top_1()
                             .right_1()
                             .flex()
-                            .rounded_md()
+                            .p_1()
+                            .rounded_lg()
                             .bg(gpui::rgba(0x141416b0))
                             .invisible()
                             .group_hover("queue-card", |style| style.visible())
+                            .child(panel_button(
+                                ("home-queue-play", index),
+                                Icon::Play,
+                                "播放",
+                                true,
+                                cx,
+                                move |player, window, cx| {
+                                    player.play_item(index, true, window, cx);
+                                },
+                            ))
+                            .child(panel_button(
+                                ("home-queue-restart", index),
+                                Icon::Replay,
+                                "从头播放",
+                                true,
+                                cx,
+                                move |player, window, cx| {
+                                    player.play_item(index, false, window, cx);
+                                },
+                            ))
                             .when_some(local_path, |this, path| {
                                 this.child(panel_button(
                                     ("home-queue-reveal", index),
@@ -960,7 +981,8 @@ impl Player {
                 .top_1()
                 .right_1()
                 .flex()
-                .rounded_md()
+                .p_1()
+                .rounded_lg()
                 .bg(gpui::rgba(0x141416b0))
                 .invisible()
                 .group_hover("history-card", |style| style.visible())

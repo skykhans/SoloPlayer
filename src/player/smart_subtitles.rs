@@ -232,7 +232,7 @@ impl Player {
                         }),
                 )
                 .child(
-                    button("speech-batch", enabled.into())
+                    styled_button("speech-batch", enabled.into())
                         .justify_start()
                         .gap_2()
                         .child(Icon::CaptionFile.element(MUTED).size(px(16.0)))
@@ -251,7 +251,7 @@ impl Player {
                     .justify_between()
                     .gap_2()
                     .child(
-                        button("speech-settings", ButtonState::Transparent)
+                        styled_button("speech-settings", ButtonState::Default)
                             .child("识别设置")
                             .on_click(cx.listener(|player, _, window, cx| {
                                 player.open_subtitle_settings(window, cx)
@@ -259,7 +259,7 @@ impl Player {
                     )
                     .when(busy, |this| {
                         this.child(
-                            button("speech-stop", ButtonState::Default)
+                            styled_button("speech-stop", ButtonState::Default)
                                 .child(if self.smart.live() {
                                     "停止实时字幕"
                                 } else {

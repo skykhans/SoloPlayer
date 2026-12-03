@@ -139,7 +139,9 @@ impl Player {
                     )
                     .child(
                         div().flex().flex_none().justify_end().child(
-                            button("cancel-torrent-file", ButtonState::Default)
+                            styled_button("cancel-torrent-file", ButtonState::Default)
+                                .h(px(34.0))
+                                .px_4()
                                 .child("取消")
                                 .on_click(cx.listener(|player, _, window, cx| {
                                     player.cancel_torrent_picker(window, cx)

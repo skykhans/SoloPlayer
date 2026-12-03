@@ -71,6 +71,8 @@ icons! {
     RotateLeft => "M3 3v6h6 M3 9a9 9 0 0 1 10-5 M10 12h10v8H10Z",
     RotateRight => "M21 3v6h-6 M21 9a9 9 0 0 0-10-5 M4 12h10v8H4Z",
     ResetRotation => "M3 4v5h5 M3 9a8 8 0 0 1 13-4 M5 12h14a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z",
+    FlipHorizontal => "M12 3v18 M8 7l-5 5 5 5V7Z M16 7l5 5-5 5V7Z",
+    FlipVertical => "M3 12h18 M7 8l5-5 5 5H7Z M7 16l5 5 5-5H7Z",
     Subtitles => "M3 6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M6 11h5m3 0h4M6 15h12",
     SubtitlesOff => "M8 5h12a1 1 0 0 1 1 1v10m-5 3H4a1 1 0 0 1-1-1V8m3 7h5M3 3l18 18",
     CaptionFile => "M5 3h9l5 5v13H5ZM14 3v5h5M8 13h8m-8 4h8",

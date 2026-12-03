@@ -31,9 +31,20 @@ impl Source {
     }
 
     pub fn from_link(text: &str) -> Option<Self> {
+        Self::parse_link(text, true)
+    }
+
+    fn parse_link(text: &str, allow_thunder: bool) -> Option<Self> {
         let text = text.trim();
-        if text.starts_with("ed2k:") {
+        if text.len() >= 5 && text[..5].eq_ignore_ascii_case("ed2k:") {
             return crate::ed2k::Link::parse(text).map(Self::Ed2k);
+        }
+        if allow_thunder
+            && text.len() >= 10
+            && text[..10].eq_ignore_ascii_case("thunder://")
+            && let Some(decoded) = decode_thunder_link(&text[10..])
+        {
+            return Self::parse_link(&decoded, false);
         }
         let text = if text.starts_with("magnet:?xt=urn:btih:") && !text.contains('&') {
             text.trim_end_matches(['，', '。', '；', '、'])
@@ -47,18 +58,20 @@ impl Source {
                     .filter(|(key, _)| key == "xt")
                     .find_map(|(_, value)| {
                         value
-                            .strip_prefix("urn:btih:")?
+                            .strip_prefix("urn:btih:")
+                            .or_else(|| value.strip_prefix("URN:BTIH:"))?
                             .parse::<librqbit::dht::Id20>()
                             .ok()
                     })?;
                 Some(Self::Torrent(crate::torrent::Input::Url(url), None))
             }
-            "http" | "https" if url.has_host() => {
-                let torrent = url_file_name(&url).is_some_and(|name| {
-                    name.rsplit_once('.').is_some_and(|(stem, extension)| {
-                        !stem.is_empty() && extension.eq_ignore_ascii_case("torrent")
-                    })
-                });
+            "http" | "https" | "ftp" if url.has_host() => {
+                let torrent = url.scheme() != "ftp"
+                    && url_file_name(&url).is_some_and(|name| {
+                        name.rsplit_once('.').is_some_and(|(stem, extension)| {
+                            !stem.is_empty() && extension.eq_ignore_ascii_case("torrent")
+                        })
+                    });
                 if torrent {
                     Some(Self::Torrent(crate::torrent::Input::Url(url), None))
                 } else {
@@ -110,6 +123,50 @@ impl Source {
             ),
         }
     }
+}
+
+fn decode_thunder_link(encoded: &str) -> Option<String> {
+    let bytes = decode_base64(encoded.trim())?;
+    let text = String::from_utf8(bytes).ok()?;
+    let inner = text.strip_prefix("AA")?.strip_suffix("ZZ")?;
+    (!inner.is_empty()).then(|| inner.to_owned())
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return None;
+    }
+    let val = |byte: u8| -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn url_file_name(url: &Url) -> Option<Cow<'_, str>> {
@@ -701,7 +758,11 @@ mod tests {
             Source::from_link("https://example.com/episode.torrent%2F"),
             Some(Source::Remote(_))
         ));
-        assert!(Source::from_link("ftp://example.com/episode%2Etorrent").is_none());
+        assert!(matches!(
+            Source::from_link("ftp://example.com/episode%2Etorrent"),
+            Some(Source::Remote(_))
+        ));
+        assert!(Source::from_link("smb://example.com/episode.mp4").is_none());
     }
 
     #[test]
@@ -745,5 +806,20 @@ mod tests {
         };
         library.record(&Source::File("movie.mp4".into()), 42.0, 120.0);
         assert!(library.history.is_empty());
+    }
+
+    #[test]
+    fn parses_ftp_and_thunder_links() {
+        assert!(matches!(
+            Source::from_link("ftp://example.com/media/sample.mp4"),
+            Some(Source::Remote(url)) if url.scheme() == "ftp"
+        ));
+        // "AAhttp://example.com/video.mp4ZZ" in base64:
+        let thunder = "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vdmlkZW8ubXA0Wlo=";
+        assert!(matches!(
+            Source::from_link(thunder),
+            Some(Source::Remote(url)) if url.as_str() == "http://example.com/video.mp4"
+        ));
+        assert!(Source::from_link("thunder://invalid!!").is_none());
     }
 }

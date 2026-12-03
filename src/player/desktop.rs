@@ -6,18 +6,21 @@ mod windows_desktop {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::{
         Win32::{
-            Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, WPARAM},
+            Foundation::{
+                ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+            },
             Graphics::Dwm::{
                 DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+                DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                DwmGetWindowAttribute, DwmSetWindowAttribute,
             },
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
             },
             System::Registry::{
-                HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-                RegSetKeyValueW,
+                HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW,
+                RegGetValueW, RegSetKeyValueW,
             },
             UI::{
                 Shell::{
@@ -27,11 +30,13 @@ mod windows_desktop {
                     RemoveWindowSubclass, SIGDN_FILESYSPATH, SetWindowSubclass, Shell_NotifyIconW,
                 },
                 WindowsAndMessaging::{
-                    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, ICON_SMALL,
-                    IsIconic, MF_STRING, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
-                    SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD,
-                    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP,
-                    WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+                    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetWindowRect, HICON,
+                    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+                    HTTOPLEFT, HTTOPRIGHT, ICON_SMALL, IsIconic, IsZoomed, MF_STRING, PostMessageW,
+                    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+                    SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                    TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_NCDESTROY,
+                    WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
                 },
             },
         },
@@ -310,6 +315,48 @@ mod windows_desktop {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_ADD, &state.icon);
             }
+        } else if msg == WM_NCHITTEST {
+            let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if hit.0 == HTCLIENT as isize
+                && !unsafe { IsZoomed(hwnd).as_bool() }
+                && !unsafe { IsIconic(hwnd).as_bool() }
+            {
+                let mut rect = RECT::default();
+                let has_rect = unsafe {
+                    DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&mut rect as *mut RECT).cast(),
+                        size_of::<RECT>() as u32,
+                    )
+                    .is_ok()
+                        || GetWindowRect(hwnd, &mut rect).is_ok()
+                };
+                if has_rect {
+                    let x = (lparam.0 & 0xffff) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                    let border = 8;
+                    let left = x < rect.left + border;
+                    let right = x >= rect.right - border;
+                    let top = y < rect.top + border;
+                    let bottom = y >= rect.bottom - border;
+                    let edge = match (left, right, top, bottom) {
+                        (true, false, true, false) => Some(HTTOPLEFT),
+                        (false, true, true, false) => Some(HTTOPRIGHT),
+                        (true, false, false, true) => Some(HTBOTTOMLEFT),
+                        (false, true, false, true) => Some(HTBOTTOMRIGHT),
+                        (true, false, false, false) => Some(HTLEFT),
+                        (false, true, false, false) => Some(HTRIGHT),
+                        (false, false, true, false) => Some(HTTOP),
+                        (false, false, false, true) => Some(HTBOTTOM),
+                        _ => None,
+                    };
+                    if let Some(code) = edge {
+                        return LRESULT(code as isize);
+                    }
+                }
+            }
+            return hit;
         }
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
@@ -342,6 +389,82 @@ mod windows_desktop {
 
     pub(in crate::player) fn window_hwnd(window: &Window) -> isize {
         hwnd(window).0 as isize
+    }
+
+    pub(in crate::player) fn system_http_proxy() -> Option<String> {
+        let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+        let mut enabled: u32 = 0;
+        let mut enabled_len = size_of::<u32>() as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                w!("ProxyEnable"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut enabled as *mut u32).cast()),
+                Some(&mut enabled_len),
+            )
+        };
+        if ok.is_err() || enabled == 0 {
+            return None;
+        }
+        let mut bytes = 0u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                w!("ProxyServer"),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut bytes),
+            )
+        };
+        if ok.is_err() || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize) / 2 + 1];
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                w!("ProxyServer"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if ok.is_err() {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
+        if raw.is_empty() {
+            return None;
+        }
+        let selected = if raw.contains('=') {
+            raw.split(';')
+                .find_map(|part| part.trim().strip_prefix("http="))
+                .or_else(|| {
+                    raw.split(';')
+                        .find_map(|part| part.trim().strip_prefix("https="))
+                })
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            raw
+        };
+        if selected.is_empty() {
+            return None;
+        }
+        if selected.contains("://") {
+            Some(selected)
+        } else {
+            Some(format!("http://{selected}"))
+        }
     }
 
     pub(in crate::player) fn pick_filtered_files(
