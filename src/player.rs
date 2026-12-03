@@ -9,8 +9,9 @@ use std::{
 use gpui::{
     Action, Bounds, Context, DevicePixels, DispatchPhase, ElementId, ExternalPaths, FocusHandle,
     FontWeight, FutureExt, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, SharedString, Size,
-    UniformListScrollHandle, Window, actions, canvas, div, fill, http_client::Url, img, point,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, ScrollHandle,
+    SharedString, Size, UniformListScrollHandle, Window, actions, canvas, div, fill,
+    http_client::Url, img, point,
     prelude::*, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
@@ -19,7 +20,10 @@ use tokio::sync::Notify;
 use crate::{
     ed2k,
     icons::Icon,
-    library::{AspectRatio, Library, PlayOrder, Queue, Source, is_audio_video, is_photo, media_files},
+    library::{
+        AspectRatio, Library, PlayOrder, Queue, Source, discover_local_videos, file_name,
+        is_audio_video, is_photo, media_files,
+    },
     media::{Chapter, Media, Metadata, Mpv, Picture, Playback, Track, VideoFrame},
     preview::{PreviewDecoder, PreviewTime},
     torrent,
@@ -111,6 +115,7 @@ pub(crate) const MIN_WINDOW_HEIGHT: f32 = 580.0;
 enum HoveredCard {
     History(usize),
     Queue(usize),
+    Index(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -178,6 +183,9 @@ pub struct Player {
     smart: smart_subtitles::SmartSubtitles,
     queue: Queue,
     queue_scroll: UniformListScrollHandle,
+    home_recent_scroll: ScrollHandle,
+    home_files_scroll: UniformListScrollHandle,
+    home_index_scroll: UniformListScrollHandle,
     thumbnails: Thumbnails,
     #[cfg(target_os = "macos")]
     pointer_inside: bool,
@@ -194,6 +202,7 @@ pub struct Player {
     hovered_card: Option<HoveredCard>,
     last_unhovered_card: Option<HoveredCard>,
     home_search: gpui::Entity<links::LinkInput>,
+    media_index_scanning: bool,
     library: Library,
     saved_library: Library,
     library_path: Option<PathBuf>,
@@ -301,6 +310,9 @@ impl Player {
                 ..Queue::default()
             },
             queue_scroll: UniformListScrollHandle::new(),
+            home_recent_scroll: ScrollHandle::new(),
+            home_files_scroll: UniformListScrollHandle::new(),
+            home_index_scroll: UniformListScrollHandle::new(),
             thumbnails: Thumbnails::default(),
             #[cfg(target_os = "macos")]
             pointer_inside: false,
@@ -317,6 +329,7 @@ impl Player {
             hovered_card: None,
             last_unhovered_card: None,
             home_search,
+            media_index_scanning: false,
             saved_library,
             library,
             library_path,
@@ -353,6 +366,7 @@ impl Player {
         if !paths.is_empty() {
             player.add_paths(paths, true, window, cx);
         }
+        player.scan_media_index(window, cx);
         cx.on_app_quit(|player, _| {
             player.export_state = None;
             player.save_on_exit();
@@ -528,6 +542,29 @@ impl Player {
         self.queue.order = order;
         self.save_library();
         cx.notify();
+    }
+
+    pub(super) fn scan_media_index(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.media_index_scanning {
+            return;
+        }
+        self.media_index_scanning = true;
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let videos = cx
+                .background_executor()
+                .spawn(async move { discover_local_videos() })
+                .await;
+            let _ = view.update_in(cx, |player, _, cx| {
+                player.media_index_scanning = false;
+                if player.library.media_index != videos {
+                    player.library.media_index = videos;
+                    player.save_library();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn add_paths(

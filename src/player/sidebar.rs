@@ -12,6 +12,7 @@ pub(super) enum HomePage {
     Overview,
     Recent,
     Files,
+    Index,
 }
 
 const THUMBNAIL_SIZE: (u32, u32) = (320, 180);
@@ -104,6 +105,8 @@ impl Player {
         let search = self.home_search.read(cx).text.trim().to_lowercase();
         let page = if search.is_empty() {
             self.home_page
+        } else if self.home_page == HomePage::Index {
+            HomePage::Index
         } else {
             HomePage::Files
         };
@@ -158,6 +161,7 @@ impl Player {
                             (HomePage::Overview, Icon::Home, "首页"),
                             (HomePage::Recent, Icon::History, "最近"),
                             (HomePage::Files, Icon::Folder, "文件"),
+                            (HomePage::Index, Icon::FolderPlay, "媒体索引"),
                         ]
                         .into_iter()
                         .enumerate()
@@ -302,7 +306,8 @@ impl Player {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .px_6()
+                .pl_6()
+                .pr_1()
                 .pb_4()
                 .child(self.home_recent(true, window, cx))
                 .into_any_element(),
@@ -311,9 +316,20 @@ impl Player {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .px_6()
+                .pl_6()
+                .pr_1()
                 .pb_4()
                 .child(self.home_files(&search, window, cx))
+                .into_any_element(),
+            HomePage::Index => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .pl_6()
+                .pr_1()
+                .pb_4()
+                .child(self.home_media_index(&search, window, cx))
                 .into_any_element(),
         };
         div()
@@ -424,6 +440,7 @@ impl Player {
                     .items_center()
                     .justify_between()
                     .gap_x_2()
+                    .when(full, |this| this.pr_4())
                     .child(if full {
                         div()
                             .flex()
@@ -523,46 +540,94 @@ impl Player {
                         }
                     }
                     let groups = [("今天", today), ("过去7天", past_week), ("更早", earlier)];
+                    let active_groups: Vec<_> = groups
+                        .into_iter()
+                        .filter(|(_, indices)| !indices.is_empty())
+                        .collect();
+                    let estimated_rows: usize = active_groups
+                        .iter()
+                        .map(|(_, indices)| indices.len().div_ceil(cols))
+                        .sum();
+                    let estimated_total =
+                        active_groups.len() as f32 * 40.0 + estimated_rows as f32 * 215.0;
+                    let scrollbar = scroll_handle_scrollbar(
+                        "home-recent-scrollbar",
+                        self.home_recent_scroll.clone(),
+                        estimated_total,
+                        window,
+                        cx,
+                    );
+                    let has_scrollbar = scrollbar.is_some();
                     this.child(
                         div()
-                            .id("home-recent-scroll")
+                            .relative()
+                            .flex()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap_6()
-                            .pb_4()
-                            .children(groups.into_iter().filter(|(_, indices)| !indices.is_empty()).map(
-                                |(heading, indices)| {
-                                    let rows: Vec<_> = indices
-                                        .chunks(cols)
-                                        .map(|chunk| {
-                                            equal_grid_row(
-                                                cols,
-                                                chunk.iter().map(|&index| {
-                                                    let source =
-                                                        self.library.history[index].source.clone();
-                                                    self.load_thumbnail(&source, window, cx);
-                                                    let image = self.thumbnails.image(&source);
-                                                    self.home_history_card(index, source, image, cx)
-                                                }),
-                                            )
-                                        })
-                                        .collect();
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_3()
-                                        .child(
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("home-recent-scroll")
+                                    .track_scroll(&self.home_recent_scroll)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .pr_4()
+                                    .when(has_scrollbar, |this| this.pr_5())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_6()
+                                    .pb_4()
+                                    .children(active_groups.into_iter().map(
+                                        |(heading, indices)| {
+                                            let rows: Vec<_> = indices
+                                                .chunks(cols)
+                                                .map(|chunk| {
+                                                    equal_grid_row(
+                                                        cols,
+                                                        chunk.iter().map(|&index| {
+                                                            let source = self.library.history
+                                                                [index]
+                                                                .source
+                                                                .clone();
+                                                            self.load_thumbnail(
+                                                                &source, window, cx,
+                                                            );
+                                                            let image =
+                                                                self.thumbnails.image(&source);
+                                                            self.home_history_card(
+                                                                index, source, image, cx,
+                                                            )
+                                                        }),
+                                                    )
+                                                })
+                                                .collect();
                                             div()
-                                                .text_sm()
-                                                .text_color(rgb(MUTED))
-                                                .child(heading),
-                                        )
-                                        .child(div().flex().flex_col().gap_3().children(rows))
-                                },
-                            )),
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(rgb(MUTED))
+                                                        .child(heading),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_5()
+                                                        .children(rows),
+                                                )
+                                        },
+                                    )),
+                            )
+                            .when_some(scrollbar, |this, bar| this.child(bar)),
                     )
                 } else {
                     let visible = count.min(cols);
@@ -607,6 +672,7 @@ impl Player {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .pr_4()
                     .child(
                         div()
                             .flex()
@@ -663,36 +729,241 @@ impl Player {
                 }))
             })
             .when(matched_count > 0, |this| {
+                let scroll = self.home_files_scroll.clone();
+                let scrollbar = uniform_list_scrollbar(
+                    "home-files-scrollbar",
+                    &scroll,
+                    row_count,
+                    215.0,
+                    window,
+                    cx,
+                );
+                let has_scrollbar = scrollbar.is_some();
                 this.child(
-                    uniform_list(
-                        ("home-files-grid", cols),
-                        row_count,
-                        cx.processor(move |player, range: std::ops::Range<usize>, window, cx| {
-                            range
-                                .map(|row_index| {
-                                    let start = row_index * cols;
-                                    let end = (start + cols).min(matches.len());
-                                    equal_grid_row(
-                                        cols,
-                                        matches[start..end].iter().map(|(queue_index, source)| {
-                                            let source = source.clone();
-                                            player.load_thumbnail(&source, window, cx);
-                                            let image = player.thumbnails.image(&source);
-                                            player.home_queue_card(
-                                                *queue_index,
-                                                source,
-                                                image,
-                                                cx,
-                                            )
-                                        }),
-                                    )
-                                    .pb_3()
-                                })
-                                .collect()
-                        }),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            uniform_list(
+                                ("home-files-grid", cols),
+                                row_count,
+                                cx.processor(
+                                    move |player, range: std::ops::Range<usize>, window, cx| {
+                                        range
+                                            .map(|row_index| {
+                                                let start = row_index * cols;
+                                                let end = (start + cols).min(matches.len());
+                                                equal_grid_row(
+                                                    cols,
+                                                    matches[start..end].iter().map(
+                                                        |(queue_index, source)| {
+                                                            let source = source.clone();
+                                                            player.load_thumbnail(
+                                                                &source, window, cx,
+                                                            );
+                                                            let image =
+                                                                player.thumbnails.image(&source);
+                                                            player.home_queue_card(
+                                                                *queue_index,
+                                                                source,
+                                                                image,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    ),
+                                                )
+                                                .pb_5()
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .track_scroll(scroll)
+                            .flex_1()
+                            .h_full()
+                            .pr_4()
+                            .when(has_scrollbar, |this| this.pr_5()),
+                        )
+                        .when_some(scrollbar, |this, bar| this.child(bar)),
+                )
+            })
+    }
+
+    fn home_media_index(
+        &mut self,
+        search: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let matches: Vec<(usize, PathBuf)> = self
+            .library
+            .media_index
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| {
+                search.is_empty()
+                    || path.to_string_lossy().to_lowercase().contains(search)
+                    || file_name(path).to_lowercase().contains(search)
+            })
+            .map(|(index, path)| (index, path.clone()))
+            .collect();
+        let scanning = self.media_index_scanning;
+        let matched_count = matches.len();
+        let cols = self.home_grid_cols(window);
+        let row_count = matched_count.div_ceil(cols);
+        let matches = Arc::new(matches);
+        let add_all_matches = matches.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pr_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child("媒体索引")
+                            .when(matched_count > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(rgb(MUTED))
+                                        .child(matched_count.to_string()),
+                                )
+                            })
+                            .when(scanning, |this| {
+                                this.child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(rgb(MUTED))
+                                        .child("扫描中..."),
+                                )
+                            }),
                     )
-                    .flex_1()
-                    .min_h_0(),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                home_pill_button(
+                                    "index-rescan",
+                                    Icon::Replay,
+                                    if scanning { "扫描中..." } else { "重新扫描" },
+                                    !scanning,
+                                )
+                                .when(!scanning, |this| {
+                                    this.on_click(cx.listener(|player, _, window, cx| {
+                                        player.scan_media_index(window, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                home_pill_button(
+                                    "index-add-all",
+                                    Icon::Plus,
+                                    "全部加入列表",
+                                    matched_count > 0,
+                                )
+                                .when(matched_count > 0, |this| {
+                                    this.on_click(cx.listener(move |player, _, _, cx| {
+                                        let sources = add_all_matches
+                                            .iter()
+                                            .map(|(_, path)| Source::from_path(path.clone()));
+                                        player.queue.add_batch(sources);
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                    ),
+            )
+            .when(matched_count == 0, |this| {
+                this.child(empty(if scanning {
+                    "正在扫描本机视频文件..."
+                } else if search.is_empty() {
+                    "未找到本机视频文件，点击重新扫描"
+                } else {
+                    "没有匹配的媒体"
+                }))
+            })
+            .when(matched_count > 0, |this| {
+                let scroll = self.home_index_scroll.clone();
+                let scrollbar = uniform_list_scrollbar(
+                    "home-index-scrollbar",
+                    &scroll,
+                    row_count,
+                    215.0,
+                    window,
+                    cx,
+                );
+                let has_scrollbar = scrollbar.is_some();
+                this.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            uniform_list(
+                                ("home-index-grid", cols),
+                                row_count,
+                                cx.processor(
+                                    move |player, range: std::ops::Range<usize>, window, cx| {
+                                        range
+                                            .map(|row_index| {
+                                                let start = row_index * cols;
+                                                let end = (start + cols).min(matches.len());
+                                                equal_grid_row(
+                                                    cols,
+                                                    matches[start..end].iter().map(
+                                                        |(index, path)| {
+                                                            let source =
+                                                                Source::from_path(path.clone());
+                                                            player.load_thumbnail(
+                                                                &source, window, cx,
+                                                            );
+                                                            let image =
+                                                                player.thumbnails.image(&source);
+                                                            player.home_index_card(
+                                                                *index,
+                                                                path.clone(),
+                                                                image,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    ),
+                                                )
+                                                .pb_5()
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .track_scroll(scroll)
+                            .flex_1()
+                            .h_full()
+                            .pr_4()
+                            .when(has_scrollbar, |this| this.pr_5()),
+                        )
+                        .when_some(scrollbar, |this, bar| this.child(bar)),
                 )
             })
     }
@@ -784,6 +1055,7 @@ impl Player {
         let (id_tag, index) = match target {
             HoveredCard::History(index) => ("history-zoom", index),
             HoveredCard::Queue(index) => ("queue-zoom", index),
+            HoveredCard::Index(index) => ("index-zoom", index),
         };
         let slot = div().w_full().h(px(147.0)).child(card);
         if self.hovered_card == Some(target) {
@@ -817,14 +1089,17 @@ impl Player {
         let label = source.label();
         let card = self.history_card(index, source, image, cx);
         div()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .child(self.card_zoom_slot(HoveredCard::History(index), card))
             .child(
                 div()
+                    .min_w_0()
                     .max_h(px(40.0))
                     .overflow_hidden()
+                    .line_height(px(20.0))
                     .text_sm()
                     .text_color(rgb(MUTED))
                     .child(label),
@@ -911,14 +1186,106 @@ impl Player {
                             )),
                     );
         div()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .child(self.card_zoom_slot(HoveredCard::Queue(index), card))
             .child(
                 div()
+                    .min_w_0()
                     .max_h(px(40.0))
                     .overflow_hidden()
+                    .line_height(px(20.0))
+                    .text_sm()
+                    .text_color(rgb(if selected { TEXT } else { MUTED }))
+                    .child(label),
+            )
+    }
+
+    fn home_index_card(
+        &self,
+        index: usize,
+        path: PathBuf,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let label = file_name(&path);
+        let tooltip_label = path.display().to_string();
+        let source = Source::from_path(path.clone());
+        let selected = self
+            .source
+            .as_ref()
+            .is_some_and(|current| current.same_media(&source));
+        let play_source = source.clone();
+        let play_action_source = source.clone();
+        let queue_source = source.clone();
+        let reveal_path = path.clone();
+
+        let card = thumbnail_card(("home-index-row", index), selected)
+            .group("index-card")
+            .on_hover(cx.listener(move |player, is_hovered: &bool, _, cx| {
+                player.update_hovered_card(HoveredCard::Index(index), *is_hovered, cx);
+            }))
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(tooltip_label.clone().into())).into())
+            .on_click(cx.listener(move |player, _, window, cx| {
+                player.play_history(&play_source, true, window, cx);
+            }))
+            .child(thumbnail(image, &source))
+            .child(
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .flex()
+                    .p_1()
+                    .rounded_lg()
+                    .bg(gpui::rgba(0x141416b0))
+                    .invisible()
+                    .group_hover("index-card", |style| style.visible())
+                    .child(panel_button(
+                        ("home-index-play", index),
+                        Icon::Play,
+                        "播放",
+                        true,
+                        cx,
+                        move |player, window, cx| {
+                            player.play_history(&play_action_source, true, window, cx);
+                        },
+                    ))
+                    .child(panel_button(
+                        ("home-index-queue", index),
+                        Icon::Plus,
+                        "加入播放列表",
+                        true,
+                        cx,
+                        move |player, _, cx| {
+                            player.queue.add(queue_source.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .child(panel_button(
+                        ("home-index-reveal", index),
+                        Icon::FolderLocate,
+                        "打开所在目录",
+                        true,
+                        cx,
+                        move |_, _, cx| cx.reveal_path(&reveal_path),
+                    )),
+            );
+
+        div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.card_zoom_slot(HoveredCard::Index(index), card))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_h(px(40.0))
+                    .overflow_hidden()
+                    .line_height(px(20.0))
                     .text_sm()
                     .text_color(rgb(if selected { TEXT } else { MUTED }))
                     .child(label),
@@ -1143,8 +1510,8 @@ impl Player {
             .when(count > 0, |this| {
                 this.child(
                     div()
-                        .relative()
                         .flex()
+                        .gap_1p5()
                         .h(px(list_height))
                         .child(
                             uniform_list(
@@ -1165,7 +1532,6 @@ impl Player {
                                             .w_full()
                                             .justify_start()
                                             .gap_2()
-                                            .when(has_scrollbar, |this| this.pr_3())
                                             .child(
                                                 div()
                                                     .w(px(96.0))
@@ -1185,36 +1551,54 @@ impl Player {
                             )
                             .track_scroll(self.queue_scroll.clone())
                             .flex_1()
+                            .min_w_0()
                             .h_full(),
                         )
                         .when(has_scrollbar, |this| {
-                            let scroll_handle = base_handle.clone();
+                            let click_handle = base_handle.clone();
+                            let drag_handle = base_handle.clone();
                             this.child(
                                 div()
                                     .id("quick-queue-scrollbar")
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .right_0()
-                                    .w(px(8.0))
+                                    .relative()
+                                    .flex_none()
+                                    .h_full()
+                                    .w(px(6.0))
                                     .rounded_full()
                                     .bg(gpui::rgba(0xffffff14))
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                                            let bounds = scroll_handle.bounds();
+                                            let bounds = click_handle.bounds();
                                             let rel_y: f32 =
                                                 (event.position.y - bounds.top()).into();
                                             let fraction = ((rel_y - thumb_height * 0.5) / travel)
                                                 .clamp(0.0, 1.0);
-                                            scroll_handle.set_offset(point(
+                                            click_handle.set_offset(point(
                                                 px(0.0),
                                                 px(-fraction * max_offset),
                                             ));
                                             cx.notify();
                                         }),
                                     )
+                                    .on_mouse_move(cx.listener(
+                                        move |_, event: &MouseMoveEvent, _, cx| {
+                                            if event.pressed_button == Some(MouseButton::Left) {
+                                                let bounds = drag_handle.bounds();
+                                                let rel_y: f32 =
+                                                    (event.position.y - bounds.top()).into();
+                                                let fraction =
+                                                    ((rel_y - thumb_height * 0.5) / travel)
+                                                        .clamp(0.0, 1.0);
+                                                drag_handle.set_offset(point(
+                                                    px(0.0),
+                                                    px(-fraction * max_offset),
+                                                ));
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .absolute()
@@ -1353,6 +1737,96 @@ fn nav_item(
             .child(icon.element(icon_color).size(px(18.0)))
             .child(label)
     }
+}
+
+fn uniform_list_scrollbar(
+    id: &'static str,
+    scroll: &UniformListScrollHandle,
+    row_count: usize,
+    estimated_row_height: f32,
+    window: &Window,
+    cx: &mut Context<Player>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    scroll_handle_scrollbar(
+        id,
+        scroll.0.borrow().base_handle.clone(),
+        row_count as f32 * estimated_row_height,
+        window,
+        cx,
+    )
+}
+
+fn scroll_handle_scrollbar(
+    id: &'static str,
+    base_handle: gpui::ScrollHandle,
+    estimated_total: f32,
+    window: &Window,
+    cx: &mut Context<Player>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let measured_height: f32 = base_handle.bounds().size.height.into();
+    let list_height = if measured_height > 0.0 {
+        measured_height
+    } else {
+        (f32::from(window.viewport_size().height) - 180.0).max(200.0)
+    };
+    let measured_max: f32 = base_handle.max_offset().height.into();
+    let max_offset = if measured_max > 0.0 {
+        measured_max
+    } else {
+        (estimated_total - list_height).max(0.0)
+    };
+    if max_offset <= 0.5 {
+        return None;
+    }
+    let total_height = list_height + max_offset;
+    let current_offset: f32 = (-f32::from(base_handle.offset().y)).clamp(0.0, max_offset);
+    let thumb_height = (list_height * (list_height / total_height)).clamp(24.0, list_height);
+    let travel = (list_height - thumb_height).max(1.0);
+    let thumb_top = (current_offset / max_offset) * travel;
+
+    let click_handle = base_handle.clone();
+    let drag_handle = base_handle;
+    Some(
+        div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(6.0))
+            .rounded_full()
+            .bg(gpui::rgba(0xffffff14))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    let bounds = click_handle.bounds();
+                    let rel_y: f32 = (event.position.y - bounds.top()).into();
+                    let fraction = ((rel_y - thumb_height * 0.5) / travel).clamp(0.0, 1.0);
+                    click_handle.set_offset(point(px(0.0), px(-fraction * max_offset)));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    let bounds = drag_handle.bounds();
+                    let rel_y: f32 = (event.position.y - bounds.top()).into();
+                    let fraction = ((rel_y - thumb_height * 0.5) / travel).clamp(0.0, 1.0);
+                    drag_handle.set_offset(point(px(0.0), px(-fraction * max_offset)));
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(1.0))
+                    .right(px(1.0))
+                    .top(px(thumb_top))
+                    .h(px(thumb_height))
+                    .rounded_full()
+                    .bg(gpui::rgba(0xffffff58)),
+            ),
+    )
 }
 
 fn home_tile(

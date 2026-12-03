@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -212,6 +212,12 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "aac", "m4a", "flac", "wav", "ogg", "opus", "aiff", "alac", "wma", "ape", "ac3", "dts",
 ];
 
+pub fn is_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|suffix| suffix.to_str())
+        .is_some_and(|suffix| VIDEO_EXTENSIONS.contains(&suffix.to_ascii_lowercase().as_str()))
+}
+
 pub fn is_audio_video(path: &Path) -> bool {
     path.extension()
         .and_then(|suffix| suffix.to_str())
@@ -234,6 +240,179 @@ pub fn media_files(folder: &Path, photos_only: bool) -> io::Result<Vec<PathBuf>>
     }
     files.sort();
     Ok(files)
+}
+
+const MAX_INDEX_DEPTH: usize = 8;
+const MAX_INDEX_FILES: usize = 10_000;
+
+fn should_skip_index_dir(name: &str) -> bool {
+    if name.starts_with('.') || name.starts_with('$') {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "appdata"
+            | "recovery"
+            | "system volume information"
+            | "$recycle.bin"
+            | "node_modules"
+            | "target"
+            | "build"
+            | "dist"
+            | "venv"
+            | "__pycache__"
+            | "windowsapps"
+            | "msocache"
+            | "perflogs"
+            | "library"
+    )
+}
+
+fn collect_videos_in(
+    dir: &Path,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_INDEX_DEPTH || out.len() >= MAX_INDEX_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        if out.len() >= MAX_INDEX_FILES {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if let Ok(meta) = entry.metadata() {
+                let attrs = meta.file_attributes();
+                if attrs & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    continue;
+                }
+            }
+        }
+        if file_type.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && !should_skip_index_dir(name)
+            {
+                subdirs.push(path);
+            }
+        } else if file_type.is_file() && is_video(&path) {
+            let key = path.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(path);
+            }
+        }
+    }
+    for subdir in subdirs {
+        if out.len() >= MAX_INDEX_FILES {
+            break;
+        }
+        collect_videos_in(&subdir, depth + 1, seen, out);
+    }
+}
+
+fn default_video_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
+            core::PCWSTR,
+        };
+        const DRIVE_FIXED: u32 = 3;
+
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            for sub in ["Videos", "Downloads", "Desktop", "Documents"] {
+                let path = profile.join(sub);
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+        if let Some(public) = std::env::var_os("PUBLIC").map(PathBuf::from) {
+            let path = public.join("Videos");
+            if path.is_dir() {
+                roots.push(path);
+            }
+        }
+        if let Some(onedrive) = std::env::var_os("OneDrive").map(PathBuf::from) {
+            for sub in ["Videos", "Desktop", "Documents", "视频", "桌面"] {
+                let path = onedrive.join(sub);
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+
+        let system_drive = std::env::var_os("SystemDrive")
+            .and_then(|value| value.to_str().map(|s| s.to_ascii_uppercase()));
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26_u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let drive_tag = format!("{letter}:");
+            if system_drive.as_deref() == Some(drive_tag.as_str()) {
+                continue;
+            }
+            let root_str = format!("{letter}:\\");
+            let wide: Vec<u16> = std::ffi::OsStr::new(&root_str)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == DRIVE_FIXED {
+                let path = PathBuf::from(root_str);
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for sub in ["Movies", "Videos", "Downloads", "Desktop", "Documents"] {
+                let path = home.join(sub);
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+    roots
+}
+
+pub fn discover_local_videos() -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut videos = Vec::new();
+    for root in default_video_search_roots() {
+        collect_videos_in(&root, 0, &mut seen, &mut videos);
+        if videos.len() >= MAX_INDEX_FILES {
+            break;
+        }
+    }
+    videos.sort_by(|a, b| file_name(a).to_lowercase().cmp(&file_name(b).to_lowercase()));
+    videos
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -478,6 +657,7 @@ pub struct Library {
     pub detect_clipboard_links: bool,
     pub hide_recent: bool,
     pub incognito: bool,
+    pub media_index: Vec<PathBuf>,
 }
 
 impl Default for Library {
@@ -512,6 +692,7 @@ impl Default for Library {
             detect_clipboard_links: false,
             hide_recent: false,
             incognito: false,
+            media_index: Vec::new(),
         }
     }
 }
