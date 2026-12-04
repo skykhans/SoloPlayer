@@ -29,8 +29,12 @@ impl FilePicker {
 
 impl Player {
     fn play_torrent_file(&mut self, selected: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let picker = self.torrent_picker.take().unwrap();
-        let _ = picker.select.send(picker.files[selected].id);
+        let Some(picker) = self.torrent_picker.take() else {
+            return;
+        };
+        if let Some(file) = picker.files.get(selected) {
+            let _ = picker.select.send(file.id);
+        }
         self.focus.focus(window);
         cx.notify();
     }
@@ -48,13 +52,21 @@ impl Player {
     ) {
         match event.keystroke.key.as_str() {
             "enter" => {
-                if let Some(selected) = self.torrent_picker.as_ref().unwrap().selected {
+                if let Some(selected) = self
+                    .torrent_picker
+                    .as_ref()
+                    .and_then(|picker| picker.selected)
+                {
                     self.play_torrent_file(selected, window, cx);
                 }
             }
             "up" | "down" => {
-                let picker = self.torrent_picker.as_mut().unwrap();
-                let last = picker.files.len() - 1;
+                let Some(picker) = self.torrent_picker.as_mut() else {
+                    return;
+                };
+                let Some(last) = picker.files.len().checked_sub(1) else {
+                    return;
+                };
                 let index = if event.keystroke.key == "up" {
                     picker
                         .selected

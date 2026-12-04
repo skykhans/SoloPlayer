@@ -24,8 +24,12 @@ pub struct Link {
 
 impl Link {
     pub fn parse(url: &str) -> Option<Self> {
-        let fields = url.strip_prefix("ed2k://|file|")?;
-        if url.chars().any(char::is_control) {
+        let prefix = url.get(..13)?;
+        if !prefix.eq_ignore_ascii_case("ed2k://|file|") {
+            return None;
+        }
+        let fields = url.get(13..)?;
+        if url.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
             return None;
         }
         let mut fields = fields.split('|');
@@ -122,6 +126,7 @@ fn wait_for_file(
 ) -> Result<Option<PathBuf>, String> {
     let path = incoming.join(&link.name);
     let mut submitted = false;
+    let mut last_partial_size: Option<(u64, u8)> = None;
     loop {
         if stopped.try_recv() != Err(TryRecvError::Empty) {
             return Ok(None);
@@ -129,6 +134,21 @@ fn wait_for_file(
         match File::open(&path) {
             Ok(file) => {
                 let size = file.metadata().map_err(|error| error.to_string())?.len();
+                if size < link.size && submitted {
+                    let stalled = match last_partial_size {
+                        Some((prev, count)) if prev == size => count.saturating_add(1),
+                        _ => 0,
+                    };
+                    if stalled < 5 {
+                        last_partial_size = Some((size, stalled));
+                        if stopped.recv_timeout(Duration::from_secs(1))
+                            != Err(RecvTimeoutError::Timeout)
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
                 if size != link.size {
                     return Err(format!(
                         "aMule 下载目录中的同名文件大小不符 · {}",
@@ -148,7 +168,9 @@ fn wait_for_file(
                     None => return Ok(None),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                last_partial_size = None;
+            }
             Err(error) => return Err(format!("无法读取 aMule 下载目录 · {error}")),
         }
         if !submitted {
@@ -190,10 +212,11 @@ fn submit(link: &Link, stopped: &Receiver<()>) -> Result<bool, String> {
             output
                 .seek(SeekFrom::Start(0))
                 .map_err(|error| error.to_string())?;
-            let mut text = String::new();
+            let mut bytes = Vec::new();
             output
-                .read_to_string(&mut text)
+                .read_to_end(&mut bytes)
                 .map_err(|error| error.to_string())?;
+            let text = String::from_utf8_lossy(&bytes);
             if status.success()
                 && (text.contains("Request succeeded") || text.contains("already on list"))
             {
@@ -238,5 +261,20 @@ fn hash_file(
             return Ok(Some(aggregate.finalize().into()));
         }
         remaining -= length as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_case_insensitive_ed2k_and_rejects_whitespace() {
+        let valid = "ED2K://|FILE|movie.mp4|1024|0123456789abcdef0123456789abcdef|/";
+        let link = Link::parse(valid).expect("valid uppercase ed2k");
+        assert_eq!(link.name, "movie.mp4");
+
+        let with_space = "ed2k://|file|my movie.mp4|1024|0123456789abcdef0123456789abcdef|/";
+        assert!(Link::parse(with_space).is_none());
     }
 }

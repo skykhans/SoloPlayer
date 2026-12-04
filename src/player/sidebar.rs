@@ -16,7 +16,7 @@ pub(super) enum HomePage {
 }
 
 const THUMBNAIL_SIZE: (u32, u32) = (320, 180);
-const THUMBNAIL_CACHE_SIZE: usize = 64;
+const THUMBNAIL_CACHE_SIZE: usize = crate::library::HISTORY_LIMIT + 32;
 
 #[derive(Default)]
 pub(super) struct Thumbnails {
@@ -92,9 +92,12 @@ impl Player {
                 "清空播放列表",
                 !self.queue.items.is_empty(),
                 cx,
-                |player, _, cx| {
-                    player.queue.items.clear();
-                    player.queue.current = None;
+                |player, window, cx| {
+                    player.queue.clear();
+                    player.clear_hovered_card();
+                    if player.playback_menu == Some(menus::PlaybackMenu::Queue) {
+                        player.close_playback_menu(window);
+                    }
                     cx.notify();
                 },
             ),
@@ -169,6 +172,7 @@ impl Player {
                             nav_item(("home-page", index), icon, label, page == target, collapsed)
                                 .on_click(cx.listener(move |player, _, window, cx| {
                                     player.home_page = target;
+                                    player.clear_hovered_card();
                                     player.home_search.update(cx, |input, cx| input.clear(cx));
                                     player.focus.focus(window);
                                     cx.notify();
@@ -228,6 +232,7 @@ impl Player {
                 .when(can_go_back, |this| {
                     this.on_click(cx.listener(|player, _, window, cx| {
                         player.home_page = HomePage::Overview;
+                        player.clear_hovered_card();
                         player.home_search.update(cx, |input, cx| input.clear(cx));
                         player.focus.focus(window);
                         cx.notify();
@@ -252,7 +257,11 @@ impl Player {
                     .on_key_down(cx.listener(
                         |player, event: &gpui::KeyDownEvent, window, cx| {
                             match event.keystroke.key.as_str() {
-                                "escape" => player.focus.focus(window),
+                                "escape" => {
+                                    player.home_menu_open = false;
+                                    player.focus.focus(window);
+                                    cx.notify();
+                                }
                                 "v" if event.keystroke.modifiers.secondary() => {
                                     if let Some(text) =
                                         cx.read_from_clipboard().and_then(|item| item.text())
@@ -469,6 +478,7 @@ impl Player {
                             .child(Icon::Right.element(TEXT).size(px(16.0)))
                             .on_click(cx.listener(|player, _, _, cx| {
                                 player.home_page = HomePage::Recent;
+                                player.clear_hovered_card();
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -713,8 +723,8 @@ impl Player {
                                 home_pill_button("files-clear", Icon::Trash, "清空列表", total > 0)
                                     .when(total > 0, |this| {
                                         this.on_click(cx.listener(|player, _, _, cx| {
-                                            player.queue.items.clear();
-                                            player.queue.current = None;
+                                            player.queue.clear();
+                                            player.clear_hovered_card();
                                             cx.notify();
                                         }))
                                     }),
@@ -1116,13 +1126,8 @@ impl Player {
         let label = source.label();
         let tooltip_label = label.clone();
         let selected = self.queue.current == Some(index);
-        let local_path = match &source {
-            Source::File(path) | Source::Torrent(torrent::Input::File(path), _) => {
-                Some(path.clone())
-            }
-            _ => None,
-        };
-        let card = thumbnail_card(("home-queue-row", index), selected)
+        let local_path = source.local_path().map(std::path::Path::to_path_buf);
+        let card = thumbnail_card(("home-queue-row", index))
             .group("queue-card")
             .on_hover(cx.listener(move |player, is_hovered: &bool, _, cx| {
                 player.update_hovered_card(HoveredCard::Queue(index), *is_hovered, cx);
@@ -1222,7 +1227,7 @@ impl Player {
         let queue_source = source.clone();
         let reveal_path = path.clone();
 
-        let card = thumbnail_card(("home-index-row", index), selected)
+        let card = thumbnail_card(("home-index-row", index))
             .group("index-card")
             .on_hover(cx.listener(move |player, is_hovered: &bool, _, cx| {
                 player.update_hovered_card(HoveredCard::Index(index), *is_hovered, cx);
@@ -1304,18 +1309,8 @@ impl Player {
         let resume = source.clone();
         let restart = source.clone();
         let remove = source.clone();
-        let local_path = match &source {
-            Source::File(path) | Source::Torrent(torrent::Input::File(path), _) => {
-                Some(path.clone())
-            }
-            _ => None,
-        };
-        thumbnail_card(
-            ("history-row", index),
-            self.source
-                .as_ref()
-                .is_some_and(|current| current.same_history_entry(&source)),
-        )
+        let local_path = source.local_path().map(std::path::Path::to_path_buf);
+        thumbnail_card(("history-row", index))
         .group("history-card")
         .on_hover(cx.listener(move |player, is_hovered: &bool, _, cx| {
             player.update_hovered_card(HoveredCard::History(index), *is_hovered, cx);
@@ -1654,8 +1649,10 @@ fn make_window_drag_area(element: gpui::Div, cx: &Context<Player>) -> gpui::Div 
     {
         element.on_mouse_down(
             MouseButton::Left,
-            cx.listener(|player, event: &MouseDownEvent, _, _| {
-                player.toolbar_drag = Some(event.position);
+            cx.listener(|player, event: &MouseDownEvent, window, _| {
+                if !window.is_fullscreen() {
+                    player.toolbar_drag = Some(event.position);
+                }
             }),
         )
     }
@@ -1663,7 +1660,9 @@ fn make_window_drag_area(element: gpui::Div, cx: &Context<Player>) -> gpui::Div 
     {
         let _ = cx;
         element.on_mouse_down(MouseButton::Left, |_, window, _| {
-            tools::start_window_drag(window);
+            if !window.is_fullscreen() {
+                tools::start_window_drag(window);
+            }
         })
     }
 }
@@ -1889,7 +1888,7 @@ fn equal_grid_row(cols: usize, cells: impl IntoIterator<Item = gpui::Div>) -> gp
     row
 }
 
-fn thumbnail_card(id: impl Into<ElementId>, _selected: bool) -> gpui::Stateful<gpui::Div> {
+fn thumbnail_card(id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .relative()
@@ -1902,16 +1901,7 @@ fn thumbnail_card(id: impl Into<ElementId>, _selected: bool) -> gpui::Stateful<g
 fn thumbnail(image: Option<Arc<RenderImage>>, source: &Source) -> gpui::Div {
     let icon = match source {
         Source::File(_) if source.is_photo() => Icon::Album,
-        Source::File(path)
-            if path
-                .extension()
-                .and_then(|suffix| suffix.to_str())
-                .is_some_and(|suffix| {
-                    crate::library::AUDIO_EXTENSIONS.contains(&suffix.to_ascii_lowercase().as_str())
-                }) =>
-        {
-            Icon::Audio
-        }
+        Source::File(path) if crate::library::is_audio(path) => Icon::Audio,
         Source::File(_) => Icon::Play,
         _ => Icon::Link,
     };

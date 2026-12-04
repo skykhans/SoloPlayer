@@ -76,11 +76,28 @@ impl Worker {
                         .build()
                         .map_err(|error| format!("无法启动 BT 引擎 · {error}"))?;
                     runtime.block_on(async {
-                        tokio::select! {
+                        let session = match Session::new_with_opts(
+                            cache.path().to_owned(),
+                            SessionOptions {
+                                dht: Some(DhtSessionConfig {
+                                    persistence: None,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        {
+                            Ok(session) => session,
+                            Err(error) => return Err(format!("无法启动 BT 会话 · {error:#}")),
+                        };
+                        let result = tokio::select! {
                             biased;
                             _ = stopped => Ok(()),
-                            result = serve(input, requested_file, cache.path(), &send, &stats) => result,
-                        }
+                            result = serve(session.clone(), input, requested_file, &send, &stats) => result,
+                        };
+                        let _ = tokio::time::timeout(Duration::from_secs(2), session.stop()).await;
+                        result
                     })
                 };
                 if let Err(error) = run() {
@@ -141,9 +158,9 @@ fn playable_files(
 }
 
 async fn serve(
+    session: Arc<Session>,
     input: Input,
     requested_file: Option<File>,
-    cache: &Path,
     send: &mpsc::Sender<Result<Event, String>>,
     cached_bytes: &AtomicU64,
 ) -> Result<(), String> {
@@ -153,18 +170,6 @@ async fn serve(
         ),
         Input::Url(url) => AddTorrent::from_url(url.to_string()),
     };
-    let session = Session::new_with_opts(
-        cache.to_owned(),
-        SessionOptions {
-            dht: Some(DhtSessionConfig {
-                persistence: None,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|error| format!("无法启动 BT 会话 · {error:#}"))?;
     let list = tokio::time::timeout(
         Duration::from_secs(60),
         session.add_torrent(

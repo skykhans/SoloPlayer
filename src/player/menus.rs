@@ -23,16 +23,8 @@ impl PlaybackMenu {
 
 const PLAYBACK_MENU_GAP: Pixels = px(8.0);
 
-const PICTURE_RATIOS: [(AspectRatio, &str); 5] = [
-    (AspectRatio::Original, "原始"),
-    (AspectRatio::Fill, "铺满"),
-    (AspectRatio::Wide, "16:9"),
-    (AspectRatio::Standard, "4:3"),
-    (AspectRatio::Ultrawide, "21:9"),
-];
-
 impl Player {
-    pub(super) fn close_playback_menu(&mut self, _window: &mut Window) -> bool {
+    pub(super) fn close_playback_menu(&mut self, _window: &Window) -> bool {
         self.menu_close_task = None;
         self.menu_popup_hovered = false;
         self.menu_trigger_hovered = None;
@@ -97,6 +89,7 @@ impl Player {
     ) -> gpui::Stateful<gpui::Div> {
         let state = ButtonState::selected(self.playback_menu == Some(menu));
         let enabled = match menu {
+            PlaybackMenu::Picture => self.is_active_video(),
             PlaybackMenu::Subtitles => self.playback.ready,
             PlaybackMenu::Queue => !self.queue.items.is_empty(),
             _ => true,
@@ -113,7 +106,7 @@ impl Player {
             PlaybackMenu::Queue => button("queue", state).child("选集"),
             PlaybackMenu::Volume => icon_button(
                 "volume",
-                if self.muted {
+                if self.library.muted {
                     Icon::Muted
                 } else {
                     Icon::Volume
@@ -136,7 +129,7 @@ impl Player {
                 if menu == PlaybackMenu::Volume {
                     player.mute(cx);
                 } else {
-                    player.open_playback_menu(menu, window, cx);
+                    player.toggle_playback_menu(menu, window, cx);
                 }
             }))
         });
@@ -231,14 +224,18 @@ impl Player {
                 .child(self.slider(Slider::Volume, cx))
                 .child(action_button(
                     "quick-mute",
-                    if self.muted {
+                    if self.library.muted {
                         Icon::Muted
                     } else {
                         Icon::Volume
                     },
-                    if self.muted { "取消静音" } else { "静音" },
+                    if self.library.muted {
+                        "取消静音"
+                    } else {
+                        "静音"
+                    },
                     Mute,
-                    ButtonState::selected(self.muted),
+                    ButtonState::selected(self.library.muted),
                 ))
                 .into_any_element(),
         };
@@ -329,10 +326,7 @@ impl Player {
                             .child(Icon::Replay.element(TEXT).size(px(14.0)))
                             .child("恢复默认")
                             .on_click(cx.listener(|player, _, window, cx| {
-                                player.change_picture(cx, |picture| *picture = Picture::default());
-                                player.set_aspect_ratio(AspectRatio::Original, window, cx);
-                                player.set_picture_zoom(1.0, cx);
-                                player.set_window_scale(None, window, cx);
+                                player.reset_picture(window, cx);
                             })),
                     ),
             )
@@ -346,10 +340,12 @@ impl Player {
                         div()
                             .flex_1()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
-                            .children(PICTURE_RATIOS.into_iter().enumerate().map(
-                                |(index, (ratio, label))| {
+                            .children(AspectRatio::ALL.into_iter().enumerate().map(
+                                |(index, ratio)| {
+                                    let label = ratio.label();
                                     styled_button(
                                         ("quick-aspect", index),
                                         ButtonState::selected(self.library.aspect_ratio == ratio),
@@ -510,7 +506,7 @@ impl Player {
                                 .flex()
                                 .items_center()
                                 .bg(if picture.enhanced {
-                                    rgb(ACCENT).into()
+                                    rgb(ACCENT)
                                 } else {
                                     gpui::rgba(0xffffff24)
                                 })
@@ -543,6 +539,8 @@ impl Player {
             change(&mut picture);
             if media.picture() != picture {
                 self.error = media.set_picture(picture).err();
+                self.redraw = true;
+                self.render_wakeup.notify_one();
                 self.request_preview();
                 cx.notify();
             }

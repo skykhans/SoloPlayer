@@ -144,13 +144,13 @@ impl Player {
         if let Some(ExportState::Running(job)) = self.export_state.as_mut()
             && let Some(result) = job.poll()
         {
-            self.notice = Some(match result {
+            let message = match result {
                 Ok(Some(_)) => format!("已保存音频 · {}", job.output.display()),
                 Ok(None) => "已取消导出".into(),
                 Err(error) => format!("导出失败 · {error}"),
-            });
+            };
             self.export_state = None;
-            cx.notify();
+            self.show_toast(message, cx);
         }
     }
 

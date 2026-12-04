@@ -90,11 +90,19 @@ fn decode_previews(
         let Some(time) = target else {
             continue;
         };
-        media.set_picture(time.picture)?;
-        if seek_frame(&mut media, time.seconds, false, active)?
-            && let Some(frame) = media.render_frame(width, height, true)?
-            && let Some(state) = shared.upgrade()
-        {
+        if media.set_picture(time.picture).is_err() {
+            continue;
+        }
+        let Ok(seeked) = seek_frame(&mut media, time.seconds, false, active) else {
+            continue;
+        };
+        if !seeked {
+            continue;
+        }
+        let Ok(Some(frame)) = media.render_frame(width, height, true) else {
+            continue;
+        };
+        if let Some(state) = shared.upgrade() {
             let mut state = state.lock().unwrap();
             if state.frames.len() == CACHE_SIZE {
                 state.frames.pop_front();
@@ -114,12 +122,19 @@ pub fn file_thumbnail(engine: Arc<Mpv>, path: &Path) -> Result<Option<VideoFrame
     if !wait_for_frame(&mut media, || true, |media| media.restart_count > 0)? {
         return Ok(None);
     }
+    let rotated = media.sync_source_rotation()?;
     let playback = media.playback();
     if playback.seekable && !media.audio_only() && playback.duration > 0.0 {
         let seconds = (playback.duration * 0.1).min(15.0);
         if !seek_frame(&mut media, seconds, false, || true)? {
             return Ok(None);
         }
+    } else if rotated {
+        // Wait briefly for libmpv to reconfigure the transpose filter chain.
+        let restarts = media.restart_count;
+        let _ = wait_for_frame(&mut media, || true, |media| {
+            media.restart_count > restarts
+        });
     }
     media.render_frame(width, height, true)
 }
@@ -131,7 +146,12 @@ fn seek_frame(
     active: impl Fn() -> bool,
 ) -> Result<bool, String> {
     let duration = media.playback().duration;
-    media.commit_seek(seconds.min((duration - 0.001).max(0.0)), exact)?;
+    let target = if duration > 0.0 {
+        seconds.clamp(0.0, (duration - 0.001).max(0.0))
+    } else {
+        seconds.max(0.0)
+    };
+    media.commit_seek(target, exact)?;
     let mut result = None;
     wait_for_frame(media, active, |media| {
         result = media.take_seek_result();

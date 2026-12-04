@@ -1,6 +1,8 @@
 use std::{
+    collections::HashSet,
     ffi::{CStr, CString, c_char, c_int, c_void},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     ptr::{self, NonNull},
     sync::Arc,
 };
@@ -169,7 +171,6 @@ pub struct Track {
 }
 
 pub struct Chapter {
-    #[allow(dead_code)]
     pub title: String,
     pub seconds: f64,
 }
@@ -179,11 +180,8 @@ pub struct Metadata {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
-    #[allow(dead_code)]
     pub container: Option<String>,
-    #[allow(dead_code)]
     pub video_codec: Option<String>,
-    #[allow(dead_code)]
     pub audio_codec: Option<String>,
     pub resolution: Option<String>,
 }
@@ -263,7 +261,7 @@ impl Media {
         preferences: &crate::library::Library,
         start: f64,
     ) -> Result<Self> {
-        Self::load(api, url.as_str(), Some(preferences), start, c"60", None)
+        Self::load(api, url.as_str(), Some(preferences), start, c"60", Some(""))
     }
 
     pub fn open_preview(api: Arc<Mpv>, path: &Path) -> Result<Self> {
@@ -294,8 +292,13 @@ impl Media {
             (c"hr-seek", c"yes"),
             // The software render API does not rotate the pixels itself.
             (c"video-rotate", c"no"),
-            (c"sub-auto", c"exact"),
-            (c"sub-auto-exts", c"srt,ass,vtt"),
+            (c"sub-auto", c"fuzzy"),
+            (c"sub-auto-exts", c"srt,ass,ssa,vtt,sub,idx,sup,smi,sami,lrc"),
+            (c"sub-codepage", c"auto"),
+            #[cfg(target_os = "windows")]
+            (c"sub-file-paths", c"subs;Subs;subtitles;Subtitles;sub;Sub;字幕"),
+            #[cfg(not(target_os = "windows"))]
+            (c"sub-file-paths", c"subs:Subs:subtitles:Subtitles:sub:Sub:字幕"),
             (c"tls-verify", c"yes"),
             (c"network-timeout", network_timeout),
             (c"ytdl", c"no"),
@@ -322,10 +325,12 @@ impl Media {
         {
             media.set_option(name, value)?;
         }
-        if let Some(proxy) = http_proxy
-            && let Ok(proxy) = CString::new(proxy)
-        {
-            media.set_option(c"http-proxy", &proxy)?;
+        if let Some(proxy) = http_proxy {
+            if proxy.is_empty() {
+                let _ = media.set_option(c"stream-lavf-o", c"http_proxy=");
+            } else if let Ok(proxy) = CString::new(proxy) {
+                media.set_option(c"http-proxy", &proxy)?;
+            }
         }
         if start > 0.0 {
             media.set_option(c"start", &CString::new(start.to_string()).unwrap())?;
@@ -410,13 +415,13 @@ impl Media {
         })
     }
 
-    fn wait_event(&self, timeout: f64) -> &Event {
+    fn wait_event(&mut self, timeout: f64) -> &Event {
         // Valid until the next wait on this handle.
         unsafe { &*(self.api.mpv_wait_event)(self.handle.as_ptr(), timeout) }
     }
 
-    fn end_reason(&self, event: &Event) -> Result<c_int> {
-        let [reason, error] = unsafe { *event.data.cast::<[c_int; 2]>() };
+    fn end_reason_data(&self, data: *const c_void) -> Result<c_int> {
+        let [reason, error] = unsafe { *data.cast::<[c_int; 2]>() };
         if reason == END_FILE_ERROR {
             self.api.check(error)?;
             return Err("无法打开媒体文件".into());
@@ -425,15 +430,20 @@ impl Media {
     }
 
     pub fn poll_events(&mut self, timeout: f64) -> Result<()> {
-        let mut event = self.wait_event(timeout);
+        let mut wait = timeout;
         loop {
-            match event.id {
+            let (id, reply_userdata, error, data) = {
+                let event = self.wait_event(wait);
+                (event.id, event.reply_userdata, event.error, event.data)
+            };
+            wait = 0.0;
+            match id {
                 EVENT_NONE => break,
                 EVENT_FILE_LOADED => self.playback.ready = true,
                 EVENT_PLAYBACK_RESTART => self.restart_count += 1,
                 EVENT_PROPERTY_CHANGE => {
                     // mpv owns the name and value until the next wait on this handle.
-                    let property = unsafe { &*event.data.cast::<EventProperty>() };
+                    let property = unsafe { &*data.cast::<EventProperty>() };
                     let name = unsafe { CStr::from_ptr(property.name) };
                     let flag = || {
                         property.format == FORMAT_FLAG
@@ -458,18 +468,17 @@ impl Media {
                         _ => {}
                     }
                 }
-                EVENT_COMMAND_REPLY if event.reply_userdata == ADD_SUBTITLE => {
-                    self.subtitle_result = Some(self.api.check(event.error));
+                EVENT_COMMAND_REPLY if reply_userdata == ADD_SUBTITLE => {
+                    self.subtitle_result = Some(self.api.check(error));
                 }
-                EVENT_SET_PROPERTY_REPLY if event.reply_userdata == self.seek_request => {
-                    self.seek_result = Some(self.api.check(event.error));
+                EVENT_SET_PROPERTY_REPLY if reply_userdata == self.seek_request => {
+                    self.seek_result = Some(self.api.check(error));
                 }
                 EVENT_END_FILE => {
-                    self.end_reason(event)?;
+                    self.end_reason_data(data)?;
                 }
                 _ => {}
             }
-            event = self.wait_event(0.0);
         }
         Ok(())
     }
@@ -658,6 +667,94 @@ impl Media {
         self.subtitle_result.take()
     }
 
+    /// Scans the video's directory (and common subtitle subfolders) for matching external
+    /// subtitles that libmpv's `sub-auto=fuzzy` may not have picked up, deduplicates against
+    /// already-loaded external tracks, and selects the highest-ranked local subtitle.
+    pub fn sync_local_subtitles(&self, video_path: &Path, preferred_language: &str) {
+        let candidates = discover_local_subtitles(video_path, preferred_language);
+        if candidates.is_empty() {
+            return;
+        }
+        let existing = self.external_subtitle_tracks();
+        let mut loaded_keys: HashSet<String> = existing
+            .iter()
+            .map(|(_, path, _)| normalized_path_key(Path::new(path)))
+            .collect();
+
+        for candidate in &candidates {
+            let key = normalized_path_key(&candidate.path);
+            if loaded_keys.contains(&key) {
+                continue;
+            }
+            let Ok(location) = Self::file_location(&candidate.path) else {
+                continue;
+            };
+            let title = candidate
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            let Ok(location_c) = CString::new(location) else {
+                continue;
+            };
+            let Ok(title_c) = CString::new(title) else {
+                continue;
+            };
+            let args = [
+                c"sub-add".as_ptr(),
+                location_c.as_ptr(),
+                c"auto".as_ptr(),
+                title_c.as_ptr(),
+                ptr::null(),
+            ];
+            if self.command(args).is_ok() {
+                loaded_keys.insert(key);
+            }
+        }
+
+        let best_key = normalized_path_key(&candidates[0].path);
+        let updated = self.external_subtitle_tracks();
+        let best_id = updated
+            .iter()
+            .find(|(_, path, _)| normalized_path_key(Path::new(path)) == best_key)
+            .map(|(id, _, _)| *id);
+
+        if let Some(best_id) = best_id {
+            let selected_external = updated.iter().find(|(_, _, selected)| *selected);
+            let should_select = match selected_external {
+                // Prefer the best local external subtitle over no subtitle or an embedded track.
+                None => true,
+                // If an external subtitle is already selected, switch only when it is not the best.
+                Some((selected_id, _, _)) => *selected_id != best_id,
+            };
+            if should_select {
+                let _ = self.select_subtitle(best_id);
+                let _ = self.show_subtitles(true);
+            }
+        }
+    }
+
+    fn external_subtitle_tracks(&self) -> Vec<(i64, String, bool)> {
+        let count = self
+            .property::<i64>(c"track-list/count", FORMAT_INT64)
+            .unwrap_or(0);
+        (0..count)
+            .filter_map(|index| {
+                let key = |field| CString::new(format!("track-list/{index}/{field}")).unwrap();
+                if self.string_property(&key("type")).as_deref() != Some("sub") {
+                    return None;
+                }
+                if self.property::<c_int>(&key("external"), FORMAT_FLAG) != Some(1) {
+                    return None;
+                }
+                let id = self.property(&key("id"), FORMAT_INT64)?;
+                let filename = self.string_property(&key("external-filename"))?;
+                let selected = self.property::<c_int>(&key("selected"), FORMAT_FLAG) == Some(1);
+                Some((id, filename, selected))
+            })
+            .collect()
+    }
+
     pub fn subtitles(&self) -> Vec<Track> {
         self.tracks("sub", "字幕")
     }
@@ -702,7 +799,6 @@ impl Media {
         self.set_string(c"sub-visibility", if show { c"yes" } else { c"no" })
     }
 
-    #[allow(dead_code)]
     pub fn select_audio(&self, id: i64) -> Result<()> {
         self.select_track(c"aid", id)
     }
@@ -753,6 +849,21 @@ impl Media {
     pub fn video_size(&self) -> Option<(i64, i64)> {
         self.property(c"dwidth", FORMAT_INT64)
             .zip(self.property(c"dheight", FORMAT_INT64))
+            .filter(|&(width, height)| width > 0 && height > 0)
+    }
+
+    pub fn sync_source_rotation(&mut self) -> Result<bool> {
+        if self.source_rotation.is_none()
+            && let Some(angle) = self.property::<i64>(c"video-dec-params/rotate", FORMAT_INT64)
+        {
+            let angle = angle.rem_euclid(360);
+            if angle != 0 {
+                self.apply_picture(angle, self.picture)?;
+            }
+            self.source_rotation = Some(angle);
+            return Ok(angle != 0);
+        }
+        Ok(false)
     }
 
     pub fn audio_only(&self) -> bool {
@@ -827,33 +938,48 @@ impl Media {
         {
             return Ok(None);
         }
-        if self.source_rotation.is_none()
-            && let Some(angle) = self.property::<i64>(c"video-dec-params/rotate", FORMAT_INT64)
-        {
-            let angle = angle.rem_euclid(360);
-            if angle != 0 {
-                self.apply_picture(angle, self.picture)?;
-            }
-            self.source_rotation = Some(angle);
-        }
+        self.sync_source_rotation()?;
         let Some((width, height)) = self.video_size() else {
             return Ok(None);
         };
-        let scale = (max_width / width as f64)
-            .min(max_height / height as f64)
+        if !(max_width > 0.0 && max_height > 0.0) {
+            return Ok(None);
+        }
+        let max_dim = 16_384.0;
+        let bound_w = max_width.min(max_dim);
+        let bound_h = max_height.min(max_dim);
+        let scale = (bound_w / width as f64)
+            .min(bound_h / height as f64)
             .min(1.0);
-        let width = (width as f64 * scale).round().max(1.0) as u32;
-        let height = (height as f64 * scale).round().max(1.0) as u32;
-        let row_bytes = width as usize * 4;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Ok(None);
+        }
+        // Keep software render target dimensions even so libmpv's YUV420p->BGR0
+        // scaler never leaves an unwritten 1px black column/row on odd edges.
+        let width = ((width as f64 * scale).round().clamp(2.0, max_dim) as u32) & !1;
+        let height = ((height as f64 * scale).round().clamp(2.0, max_dim) as u32) & !1;
+        let row_bytes = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "视频帧尺寸溢出".to_owned())?;
         // libmpv recommends 64-byte pointer and stride alignment for software rendering.
-        let stride = row_bytes.next_multiple_of(64);
-        let size = stride * height as usize;
-        if self.surface.len() < size + 63 {
-            self.surface.resize(size + 63, 0);
+        let stride = row_bytes
+            .checked_next_multiple_of(64)
+            .ok_or_else(|| "视频帧步长溢出".to_owned())?;
+        let size = stride
+            .checked_mul(height as usize)
+            .ok_or_else(|| "视频帧缓冲区溢出".to_owned())?;
+        let alloc = size
+            .checked_add(63)
+            .ok_or_else(|| "视频帧缓冲区溢出".to_owned())?;
+        if self.surface.len() < alloc {
+            self.surface.resize(alloc, 0);
         }
         let offset = self.surface.as_ptr().align_offset(64);
         let output = &mut self.surface[offset..offset + size];
-        let dimensions = [width as c_int, height as c_int];
+        let dimensions = [
+            c_int::try_from(width).map_err(|_| "视频帧宽度溢出".to_owned())?,
+            c_int::try_from(height).map_err(|_| "视频帧高度溢出".to_owned())?,
+        ];
         let block_for_target_time: c_int = 0;
         let mut params = [
             RenderParam::from_ref(12, &block_for_target_time),
@@ -950,5 +1076,489 @@ impl Drop for Media {
             }
             (self.api.mpv_terminate_destroy)(self.handle.as_ptr());
         }
+    }
+}
+
+const LOCAL_SUBTITLE_EXTENSIONS: &[&str] = &[
+    "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "sami", "lrc",
+];
+const SUBTITLE_DIR_NAMES: &[&str] = &["subs", "subtitles", "sub", "字幕"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalSubtitle {
+    path: PathBuf,
+    tier: u8,
+    lang_score: u8,
+    format_score: u8,
+    file_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EpisodeKey {
+    season: Option<u32>,
+    episode: u32,
+}
+
+impl EpisodeKey {
+    fn matches(self, other: Self) -> bool {
+        if self.episode != other.episode {
+            return false;
+        }
+        match (self.season, other.season) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
+fn discover_local_subtitles(video_path: &Path, preferred_language: &str) -> Vec<LocalSubtitle> {
+    let Some(parent) = video_path.parent() else {
+        return Vec::new();
+    };
+    let Some(video_stem) = video_path.file_stem().and_then(|stem| stem.to_str()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+
+    let mut video_count = 0usize;
+    let mut scan_dirs: Vec<(PathBuf, bool)> = vec![(parent.to_path_buf(), false)];
+    let video_stem_norm = normalize_stem(video_stem);
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if crate::library::is_video(&path) {
+                video_count += 1;
+            }
+        } else if path.is_dir()
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        {
+            let lower = name.to_ascii_lowercase();
+            if SUBTITLE_DIR_NAMES.contains(&lower.as_str()) {
+                scan_dirs.push((path.clone(), false));
+                // Common release layout: Subs/<video_stem>/Chinese.srt
+                if let Ok(sub_entries) = fs::read_dir(&path) {
+                    for sub_entry in sub_entries.flatten() {
+                        let sub_path = sub_entry.path();
+                        if sub_path.is_dir()
+                            && let Some(sub_name) =
+                                sub_path.file_name().and_then(|name| name.to_str())
+                            && (sub_name.eq_ignore_ascii_case(video_stem)
+                                || (!video_stem_norm.is_empty()
+                                    && normalize_stem(sub_name) == video_stem_norm))
+                        {
+                            scan_dirs.push((sub_path, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let single_video_dir = video_count <= 1;
+    let video_episode = extract_episode_key(video_stem);
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+
+    for (dir, dedicated_video_subdir) in scan_dirs {
+        let Ok(dir_entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let files: Vec<PathBuf> = dir_entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        let idx_stems: HashSet<String> = files
+            .iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
+            })
+            .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()))
+            .map(|stem| stem.to_ascii_lowercase())
+            .collect();
+
+        for path in files {
+            let Some(ext) = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            if !LOCAL_SUBTITLE_EXTENSIONS.contains(&ext.as_str()) {
+                continue;
+            }
+            let Some(sub_stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            // Skip VobSub binary `.sub` when a matching `.idx` exists in the same folder.
+            if ext == "sub" && idx_stems.contains(&sub_stem.to_ascii_lowercase()) {
+                continue;
+            }
+            let Some(tier) = subtitle_match_tier(
+                video_stem,
+                &video_stem_norm,
+                video_episode,
+                sub_stem,
+                dedicated_video_subdir,
+                single_video_dir,
+            ) else {
+                continue;
+            };
+            let key = normalized_path_key(&path);
+            if !seen.insert(key) {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let lang_score = local_language_score(&file_name, preferred_language);
+            let format_score = match ext.as_str() {
+                "ass" | "ssa" => 3,
+                "srt" => 2,
+                "vtt" => 1,
+                _ => 0,
+            };
+            candidates.push(LocalSubtitle {
+                path,
+                tier,
+                lang_score,
+                format_score,
+                file_name,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| b.lang_score.cmp(&a.lang_score))
+            .then_with(|| b.format_score.cmp(&a.format_score))
+            .then_with(|| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase()))
+    });
+    candidates
+}
+
+fn subtitle_match_tier(
+    video_stem: &str,
+    video_stem_norm: &str,
+    video_episode: Option<EpisodeKey>,
+    sub_stem: &str,
+    dedicated_video_subdir: bool,
+    single_video_dir: bool,
+) -> Option<u8> {
+    if sub_stem.eq_ignore_ascii_case(video_stem) {
+        return Some(4);
+    }
+    if dedicated_video_subdir {
+        return Some(3);
+    }
+    let video_lower = video_stem.to_lowercase();
+    let sub_lower = sub_stem.to_lowercase();
+    if let Some(rest) = sub_lower.strip_prefix(&video_lower)
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|ch| matches!(ch, '.' | '_' | '-' | ' ' | '[' | '(' | '【' | '（'))
+    {
+        return Some(3);
+    }
+    let sub_norm = normalize_stem(sub_stem);
+    if !video_stem_norm.is_empty() && !sub_norm.is_empty() {
+        if sub_norm == video_stem_norm {
+            return Some(3);
+        }
+        if video_stem_norm.chars().count() >= 4 && sub_norm.starts_with(video_stem_norm) {
+            return Some(3);
+        }
+    }
+    if let (Some(v_ep), Some(s_ep)) = (video_episode, extract_episode_key(sub_stem))
+        && v_ep.matches(s_ep)
+    {
+        return Some(2);
+    }
+    if single_video_dir {
+        return Some(1);
+    }
+    None
+}
+
+fn normalize_stem(stem: &str) -> String {
+    stem.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn extract_episode_key(text: &str) -> Option<EpisodeKey> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    // Pattern 1: S01E02 / s1e2
+    for i in 0..bytes.len() {
+        if bytes[i] == b's' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let (season, next) = read_digits(&bytes[i + 1..]);
+            if let Some(season) = season
+                && next > 0
+                && i + 1 + next < bytes.len()
+                && bytes[i + 1 + next] == b'e'
+            {
+                let (episode, ep_len) = read_digits(&bytes[i + 2 + next..]);
+                if let Some(episode) = episode
+                    && ep_len > 0
+                {
+                    let end = i + 2 + next + ep_len;
+                    if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                        return Some(EpisodeKey {
+                            season: Some(season),
+                            episode,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Pattern 2: 1x02
+    for i in 0..bytes.len() {
+        if bytes[i] == b'x' && i > 0 {
+            let mut start = i;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < i && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric()) {
+                let season = std::str::from_utf8(&bytes[start..i]).ok()?.parse::<u32>().ok()?;
+                let (episode, ep_len) = read_digits(&bytes[i + 1..]);
+                if let Some(episode) = episode
+                    && ep_len > 0
+                {
+                    let end = i + 1 + ep_len;
+                    if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                        return Some(EpisodeKey {
+                            season: Some(season),
+                            episode,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Pattern 3: EP02 / E02
+    for i in 0..bytes.len() {
+        if bytes[i] == b'e' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let digits_start = if bytes.get(i + 1) == Some(&b'p') {
+                i + 2
+            } else {
+                i + 1
+            };
+            let (episode, ep_len) = read_digits(&bytes[digits_start..]);
+            if let Some(episode) = episode
+                && ep_len > 0
+            {
+                let end = digits_start + ep_len;
+                if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                    return Some(EpisodeKey {
+                        season: None,
+                        episode,
+                    });
+                }
+            }
+        }
+    }
+    // Pattern 4: 第02集 / 第2话 / 第02話
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] == '第' {
+            let mut j = i + 1;
+            let mut num = 0u32;
+            let mut has_digit = false;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                has_digit = true;
+                num = num.saturating_mul(10).saturating_add(chars[j] as u32 - '0' as u32);
+                j += 1;
+            }
+            if has_digit
+                && j < chars.len()
+                && matches!(chars[j], '集' | '话' | '話' | '回')
+            {
+                return Some(EpisodeKey {
+                    season: None,
+                    episode: num,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn read_digits(bytes: &[u8]) -> (Option<u32>, usize) {
+    let mut len = 0;
+    let mut value = 0u32;
+    while len < bytes.len() && bytes[len].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u32::from(bytes[len] - b'0'));
+        len += 1;
+    }
+    if len == 0 || len > 4 {
+        (None, 0)
+    } else {
+        (Some(value), len)
+    }
+}
+
+fn local_language_score(file_name: &str, preferred_language: &str) -> u8 {
+    let lower = file_name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '&')
+        .filter(|token| !token.is_empty())
+        .collect();
+    let has = |candidates: &[&str]| tokens.iter().any(|token| candidates.contains(token));
+
+    let is_bilingual = file_name.contains("双语")
+        || file_name.contains("中英")
+        || file_name.contains("中日")
+        || has(&["bilingual", "chs&eng", "cht&eng", "zh-en", "sc&en"]);
+    let is_zh_simp = file_name.contains("简")
+        || has(&["chs", "sc", "hans", "gb", "zh-cn", "zh-hans", "zh-sg"]);
+    let is_zh_trad = file_name.contains("繁")
+        || has(&["cht", "tc", "hant", "big5", "zh-tw", "zh-hk", "zh-hant"]);
+    let is_zh = is_zh_simp
+        || is_zh_trad
+        || file_name.contains("中")
+        || has(&["zh", "zho", "chi", "cn", "chinese"]);
+    let is_en = file_name.contains("英") || has(&["en", "eng", "english"]);
+    let is_ja = file_name.contains("日") || has(&["ja", "jp", "jpn", "japanese"]);
+
+    match preferred_language {
+        "zh,zho,chi" => {
+            if is_bilingual {
+                5
+            } else if is_zh_simp {
+                4
+            } else if is_zh {
+                3
+            } else if is_en {
+                1
+            } else {
+                0
+            }
+        }
+        "en,eng" => {
+            if is_en && !is_zh {
+                5
+            } else if is_bilingual {
+                4
+            } else if is_en {
+                3
+            } else {
+                0
+            }
+        }
+        "ja,jpn" => {
+            if is_ja && !is_zh {
+                5
+            } else if is_bilingual {
+                4
+            } else if is_ja {
+                3
+            } else {
+                0
+            }
+        }
+        _ => {
+            if is_bilingual {
+                4
+            } else if is_zh_simp {
+                3
+            } else if is_zh {
+                2
+            } else if is_en {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_and_ranks_same_directory_subtitles() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("Inception.2010.1080p.mkv");
+        fs::write(&video, b"").unwrap();
+        fs::write(dir.path().join("Inception.2010.1080p.en.srt"), b"").unwrap();
+        fs::write(dir.path().join("Inception.2010.1080p.chs&eng.ass"), b"").unwrap();
+        fs::write(dir.path().join("Inception.2010.1080p.srt"), b"").unwrap();
+        fs::write(dir.path().join("盗梦空间.双语特效.ass"), b"").unwrap();
+
+        let subs = discover_local_subtitles(&video, "zh,zho,chi");
+        let names: Vec<_> = subs.iter().map(|s| s.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Inception.2010.1080p.srt",
+                "Inception.2010.1080p.chs&eng.ass",
+                "Inception.2010.1080p.en.srt",
+                "盗梦空间.双语特效.ass",
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_video_folder_only_loads_matching_episode_subtitles() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep1 = dir.path().join("Show.S01E01.1080p.mkv");
+        let ep2 = dir.path().join("Show.S01E02.1080p.mkv");
+        fs::write(&ep1, b"").unwrap();
+        fs::write(&ep2, b"").unwrap();
+        fs::write(dir.path().join("剧名.S01E01.双语.ass"), b"").unwrap();
+        fs::write(dir.path().join("剧名.S01E02.双语.ass"), b"").unwrap();
+        fs::write(dir.path().join("unrelated.srt"), b"").unwrap();
+
+        let subs = discover_local_subtitles(&ep1, "zh,zho,chi");
+        let names: Vec<_> = subs.iter().map(|s| s.file_name.as_str()).collect();
+        assert_eq!(names, vec!["剧名.S01E01.双语.ass"]);
+    }
+
+    #[test]
+    fn discovers_subs_subfolder_and_skips_vobsub_sub_when_idx_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("Movie.mkv");
+        let subs_dir = dir.path().join("Subs");
+        fs::create_dir_all(&subs_dir).unwrap();
+        fs::write(&video, b"").unwrap();
+        fs::write(subs_dir.join("Chinese.srt"), b"").unwrap();
+        fs::write(subs_dir.join("Movie.idx"), b"").unwrap();
+        fs::write(subs_dir.join("Movie.sub"), b"").unwrap();
+
+        let subs = discover_local_subtitles(&video, "zh,zho,chi");
+        let names: Vec<_> = subs.iter().map(|s| s.file_name.as_str()).collect();
+        assert_eq!(names, vec!["Movie.idx", "Chinese.srt"]);
     }
 }

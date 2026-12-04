@@ -36,11 +36,18 @@ pub(super) struct Settings {
     page: Page,
     focus: FocusHandle,
     start_on_login: Option<bool>,
-    error: Option<String>,
+    login_error: Option<String>,
+    association_error: Option<String>,
     cache_bytes: u64,
     shortcut_group: usize,
     editing_shortcut: Option<&'static str>,
     shortcut_error: Option<String>,
+}
+
+impl Settings {
+    pub(super) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
 }
 
 impl Player {
@@ -57,11 +64,7 @@ impl Player {
     }
 
     fn show_settings(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_playback_menu(window);
-        self.close_context_menu();
-        self.home_menu_open = false;
-        self.media_info = None;
-        self.links = None;
+        self.close_overlays(window);
         if let Some(settings) = self.settings.as_mut() {
             settings.page = page;
             settings.editing_shortcut = None;
@@ -77,9 +80,10 @@ impl Player {
             page,
             focus,
             start_on_login: status.as_ref().ok().copied(),
-            error: status
+            login_error: status
                 .err()
                 .map(|error| format!("无法读取开机自启状态 · {error}")),
+            association_error: None,
             cache_bytes: 0,
             shortcut_group: 0,
             editing_shortcut: None,
@@ -90,7 +94,7 @@ impl Player {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
-        self.focus.focus(window);
+        self.restore_focus(window, cx);
         cx.notify();
     }
 
@@ -162,8 +166,7 @@ impl Player {
                 self.set_play_order(defaults.play_order, cx);
                 self.change_speed(defaults.speed, cx);
                 self.set_slide_seconds(slideshow::INTERVALS[1]);
-                self.set_aspect_ratio(defaults.aspect_ratio, window, cx);
-                self.leave_actual_size(window, cx);
+                self.reset_picture(window, cx);
                 self.library.snapshot_directory = None;
                 self.library.snapshot_format = defaults.snapshot_format;
                 self.library.snapshot_mode = defaults.snapshot_mode;
@@ -177,9 +180,11 @@ impl Player {
                     media.set_number(c"audio-delay", 0.0)
                 });
                 self.library.subtitle_language = defaults.subtitle_language;
-                self.smart.language = 0;
-                self.smart.output = Output::Original;
-                self.smart.translation = Translation::DeepSeek;
+                if !self.smart.busy() {
+                    self.smart.language = 0;
+                    self.smart.output = Output::Original;
+                    self.smart.translation = Translation::default();
+                }
             }
             Page::Shortcuts => {
                 self.library.shortcuts.clear();
@@ -220,7 +225,7 @@ impl Player {
                             .pb_2()
                             .border_b_2()
                             .border_color(if active {
-                                rgb(ACCENT).into()
+                                rgb(ACCENT)
                             } else {
                                 gpui::rgba(0x00000000)
                             })
@@ -274,7 +279,7 @@ impl Player {
                                         .child(key)
                                         .into_any_element()
                                 } else {
-                                    settings_button(id, ButtonState::selected(editing))
+                                    styled_button(id, ButtonState::selected(editing))
                                         .min_w(px(108.0))
                                         .child(if editing {
                                             "按新快捷键 · Esc 取消".into()
@@ -466,7 +471,7 @@ impl Player {
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        settings_button("reset-page-defaults", ButtonState::Default)
+                                        styled_button("reset-page-defaults", ButtonState::Default)
                                             .gap_1p5()
                                             .child(Icon::Replay.element(TEXT).size(px(15.0)))
                                             .child("恢复默认设置")
@@ -524,7 +529,7 @@ impl Player {
                             ),
                         )
                         .child(
-                            settings_button("choose-cache-directory", ButtonState::Default)
+                            styled_button("choose-cache-directory", ButtonState::Default)
                                 .child("更换")
                                 .on_click(cx.listener(|player, _, window, cx| {
                                     player.choose_settings_directory(true, window, cx);
@@ -541,7 +546,7 @@ impl Player {
                         .text_sm()
                         .child(format!("{:.2} MB", thumbnails as f64 / 1_000_000.0))
                         .child(
-                            settings_button("clear-thumbnail-cache", thumbnails.gt(&0).into())
+                            styled_button("clear-thumbnail-cache", thumbnails.gt(&0).into())
                                 .child("清除缩略图")
                                 .when(thumbnails > 0, |this| {
                                     this.on_click(cx.listener(|player, _, window, cx| {
@@ -561,7 +566,7 @@ impl Player {
                         .text_sm()
                         .child(format!("{:.2} MB", torrent as f64 / 1_000_000.0))
                         .child(
-                            settings_button("clear-bt-cache", clearable.into())
+                            styled_button("clear-bt-cache", clearable.into())
                                 .child("停止 BT 播放并清除")
                                 .when(clearable, |this| {
                                     this.on_click(cx.listener(|player, _, window, cx| {
@@ -651,7 +656,7 @@ impl Player {
                         ),
                     ))
                     .child(
-                        settings_button("choose-snapshot-directory", ButtonState::Default)
+                        styled_button("choose-snapshot-directory", ButtonState::Default)
                             .child("更换")
                             .on_click(cx.listener(|player, _, window, cx| {
                                 player.choose_settings_directory(false, window, cx);
@@ -704,7 +709,7 @@ impl Player {
                         .into_iter()
                         .enumerate()
                         .map(|(index, label)| {
-                            settings_button(("association-filter", index), ButtonState::Default)
+                            styled_button(("association-filter", index), ButtonState::Default)
                                 .child(label)
                                 .on_click(cx.listener(move |player, _, _, cx| {
                                     let formats = match index {
@@ -732,7 +737,7 @@ impl Player {
                                     .associated_extensions
                                     .iter()
                                     .any(|ext| ext == format);
-                                settings_button(
+                                styled_button(
                                     SharedString::from(format!("association-{format}")),
                                     ButtonState::selected(selected),
                                 )
@@ -760,20 +765,23 @@ impl Player {
             )
             .child(
                 div().flex().child(
-                    settings_button("manage-associations", ButtonState::Default)
+                    styled_button("manage-associations", ButtonState::Default)
                         .child("打开默认应用")
                         .on_click(cx.listener(|player, _, _, cx| {
+                            let Some(settings) = player.settings.as_mut() else {
+                                return;
+                            };
                             match desktop::register_file_associations(
                                 &player.library.associated_extensions,
                             ) {
                                 Ok(()) => {
-                                    player.settings.as_mut().unwrap().error = None;
+                                    settings.association_error = None;
                                     cx.open_url(
                                         "ms-settings:defaultapps?registeredAppUser=Solo%20Player",
                                     );
                                 }
                                 Err(error) => {
-                                    player.settings.as_mut().unwrap().error =
+                                    settings.association_error =
                                         Some(format!("无法注册文件关联 · {error}"));
                                 }
                             }
@@ -781,7 +789,7 @@ impl Player {
                         })),
                 ),
             )
-            .when_some(settings.error.as_ref(), |this, error| {
+            .when_some(settings.association_error.as_ref(), |this, error| {
                 this.child(div().text_sm().text_color(rgb(ACCENT)).child(error.clone()))
             })
     }
@@ -793,30 +801,37 @@ impl Player {
             .flex_col()
             .gap_5()
             .child(
-                section("启动时").child(
+                section("启动时").child({
+                    let enabled = settings.start_on_login.is_some();
                     option(
                         "start-on-login",
                         "开机自启",
                         settings.start_on_login == Some(true),
                         false,
                     )
-                    .when(settings.start_on_login.is_some(), |this| {
+                    .when(!enabled, |this| {
+                        this.cursor_default().hover(|style| style.text_color(rgb(MUTED)))
+                    })
+                    .when(enabled, |this| {
                         this.on_click(cx.listener(|player, _, _, cx| {
-                            let settings = player.settings.as_mut().unwrap();
+                            let Some(settings) = player.settings.as_mut() else {
+                                return;
+                            };
                             let enabled = settings.start_on_login == Some(false);
                             match desktop::set_start_on_login(enabled) {
                                 Ok(()) => {
                                     settings.start_on_login = Some(enabled);
-                                    settings.error = None;
+                                    settings.login_error = None;
                                 }
                                 Err(error) => {
-                                    settings.error = Some(format!("无法修改开机自启 · {error}"))
+                                    settings.login_error =
+                                        Some(format!("无法修改开机自启 · {error}"))
                                 }
                             }
                             cx.notify();
                         }))
-                    }),
-                ),
+                    })
+                }),
             )
             .child(
                 section("播放记录")
@@ -893,7 +908,7 @@ impl Player {
                 ),
             )
             .when_some(
-                settings.error.as_ref().or(self.library_error.as_ref()),
+                settings.login_error.as_ref().or(self.library_error.as_ref()),
                 |this, error| {
                     this.child(div().text_sm().text_color(rgb(ACCENT)).child(error.clone()))
                 },
@@ -970,13 +985,7 @@ impl Player {
                         cx,
                         "播放模式",
                         player.queue.order,
-                        [
-                            (PlayOrder::InOrder, "顺序播放"),
-                            (PlayOrder::Single, "单项播放"),
-                            (PlayOrder::RepeatOne, "单项循环"),
-                            (PlayOrder::RepeatAll, "列表循环"),
-                            (PlayOrder::Shuffle, "随机播放"),
-                        ],
+                        PlayOrder::ALL.map(|order| (order, order.label())),
                         true,
                         |player, value, _, cx| player.set_play_order(value, cx),
                     ))
@@ -991,10 +1000,13 @@ impl Player {
                     .child(choices(
                         cx,
                         "每张图片停留时间",
-                        player.slide_seconds,
+                        player.library.slide_seconds,
                         slideshow::INTERVALS.map(|seconds| (seconds, format!("{seconds} 秒"))),
                         true,
-                        |player, seconds, _, _| player.set_slide_seconds(seconds),
+                        |player, seconds, _, _| {
+                            player.set_slide_seconds(seconds);
+                            player.save_library();
+                        },
                     )),
             )
             .child(
@@ -1003,14 +1015,7 @@ impl Player {
                         cx,
                         "画面比例",
                         player.library.aspect_ratio,
-                        [
-                            (AspectRatio::Original, "原始"),
-                            (AspectRatio::Fill, "铺满"),
-                            (AspectRatio::Wide, "16:9"),
-                            (AspectRatio::Standard, "4:3"),
-                            (AspectRatio::Square, "1:1"),
-                            (AspectRatio::Ultrawide, "21:9"),
-                        ],
+                        AspectRatio::ALL.map(|ratio| (ratio, ratio.label())),
                         true,
                         |player, ratio, window, cx| player.set_aspect_ratio(ratio, window, cx),
                     ))
@@ -1019,8 +1024,12 @@ impl Player {
                         "画面尺寸",
                         player.actual_size,
                         [(false, "适应窗口"), (true, "原始尺寸")],
-                        player.frame.is_some() && player.playback.video && !player.album_art,
-                        |player, _, window, cx| player.toggle_actual_size(window, cx),
+                        player.is_active_video(),
+                        |player, actual, window, cx| {
+                            if player.actual_size != actual {
+                                player.toggle_actual_size(window, cx);
+                            }
+                        },
                     )),
             )
             .child(self.snapshot_settings(cx))
@@ -1053,7 +1062,8 @@ impl Player {
             ("音频延迟", c"audio-delay", 0.1, 1000.0, " ms"),
         ] {
             let media = player.media.as_ref().filter(|_| {
-                player.playback.ready && (player.playback.video || property == c"audio-delay")
+                player.playback.ready
+                    && ((player.playback.video && !player.album_art) || property == c"audio-delay")
             });
             subtitles = subtitles.child(
                 div()
@@ -1082,7 +1092,11 @@ impl Player {
                             .text_color(rgb(MUTED))
                             .child(media.map_or_else(
                                 || "—".into(),
-                                |media| format!("{:.0}{unit}", media.number(property) * multiplier),
+                                |media| {
+                                    let value = media.number(property) * multiplier;
+                                    let value = if value.abs() < 0.5 { 0.0 } else { value };
+                                    format!("{value:.0}{unit}")
+                                },
                             )),
                     )
                     .child(
@@ -1160,10 +1174,6 @@ fn section(label: &'static str) -> gpui::Div {
         )
 }
 
-fn settings_button(id: impl Into<ElementId>, state: ButtonState) -> gpui::Stateful<gpui::Div> {
-    styled_button(id, state)
-}
-
 fn stepper_button(
     id: impl Into<ElementId>,
     icon: Icon,
@@ -1172,7 +1182,7 @@ fn stepper_button(
 ) -> gpui::Stateful<gpui::Div> {
     let state: ButtonState = enabled.into();
     let label = label.into();
-    settings_button(id, state)
+    styled_button(id, state)
         .w(px(30.0))
         .px_0()
         .child(icon.element(state.color()).size(px(16.0)))
@@ -1245,7 +1255,7 @@ fn choices<T: Copy + 'static>(
                         } else {
                             enabled.into()
                         };
-                        settings_button((label, index), state).child(text.into()).when(
+                        styled_button((label, index), state).child(text.into()).when(
                             enabled && !is_selected,
                             |this| {
                                 this.on_click(cx.listener(move |player, _, window, cx| {

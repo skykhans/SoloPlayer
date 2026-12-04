@@ -68,7 +68,7 @@ impl Player {
         self.playback.paused = paused;
         self.slide = Some(Slide {
             loading_notice_at: Some(Instant::now() + Duration::from_secs(3)),
-            remaining: Duration::from_secs(self.slide_seconds),
+            remaining: Duration::from_secs(self.library.slide_seconds),
             deadline: None,
             rotation: 0,
         });
@@ -119,7 +119,7 @@ impl Player {
             slide.deadline = None;
             if let Some(index) = self.queue.next(1, true) {
                 if self.queue.current == Some(index) {
-                    slide.remaining = Duration::from_secs(self.slide_seconds);
+                    slide.remaining = Duration::from_secs(self.library.slide_seconds);
                     slide.deadline = Some(Instant::now() + slide.remaining);
                 } else {
                     self.play_item(index, true, window, cx);
@@ -162,7 +162,7 @@ impl Player {
         } else {
             if self.playback.ended {
                 self.playback.ended = false;
-                slide.remaining = Duration::from_secs(self.slide_seconds);
+                slide.remaining = Duration::from_secs(self.library.slide_seconds);
             }
             slide.deadline = Some(now + slide.remaining);
             self.playback.paused = false;
@@ -224,7 +224,7 @@ impl Player {
     }
 
     pub(super) fn set_slide_seconds(&mut self, seconds: u64) {
-        self.slide_seconds = seconds;
+        self.library.slide_seconds = seconds;
         if let Some(slide) = &mut self.slide {
             slide.remaining = Duration::from_secs(seconds);
             if slide.deadline.is_some() {

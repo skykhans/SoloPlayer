@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct MiniPlayer {
     player: WeakEntity<Player>,
+    focus: FocusHandle,
     frame: Option<Arc<RenderImage>>,
     dimensions: Size<Pixels>,
     doubled: bool,
@@ -38,17 +39,22 @@ impl Player {
             self.close_mini(cx);
             return;
         }
-        let Some(frame) = self.frame.as_ref() else {
+        let Some(frame) = self.frame.clone() else {
             return;
         };
         if self.album_art || self.slide.is_some() {
             return;
         }
+        self.close_overlays(window);
+        if window.is_fullscreen() {
+            self.fullscreen_controls_until = None;
+            window.toggle_fullscreen();
+        }
         let player = cx.entity();
         let display = window.display(cx);
         let display_id = display.as_ref().map(|display| display.id());
         let area = display.map_or_else(|| window.bounds(), |display| display.bounds());
-        let dimensions = mini_size(frame, self.library.aspect_ratio, false);
+        let dimensions = mini_size(&frame, self.library.aspect_ratio, false);
         let bounds = Bounds::new(
             point(
                 (area.right() - dimensions.width - px(24.0)).max(area.left()),
@@ -74,7 +80,7 @@ impl Player {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     display_id,
                     titlebar: None,
-                    focus: false,
+                    focus: true,
                     is_resizable: false,
                     is_minimizable: false,
                     ..Default::default()
@@ -91,8 +97,11 @@ impl Player {
                     });
                     cx.new(|cx| {
                         cx.observe(&player, |_, _, cx| cx.notify()).detach();
+                        let focus = cx.focus_handle();
+                        focus.focus(window);
                         MiniPlayer {
                             player: player.downgrade(),
+                            focus,
                             frame: None,
                             dimensions,
                             doubled: false,
@@ -135,8 +144,8 @@ impl Render for MiniPlayer {
             .read_with(cx, |player, _| {
                 (
                     player
-                        .scrub_frame()
-                        .or(player.frame.as_ref())
+                        .frame
+                        .as_ref()
                         .cloned()
                         .filter(|_| !player.album_art),
                     player.playback.ready,
@@ -165,18 +174,28 @@ impl Render for MiniPlayer {
         #[cfg(target_os = "macos")]
         let hovered = self.pointer_inside;
         let content = div()
+            .id("mini-root")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .overflow_hidden()
             .bg(rgb(STAGE))
             .text_color(rgb(TEXT))
+            .on_key_down(cx.listener(|mini, event: &gpui::KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" | "i" => mini.restore_main_window(cx),
+                    "space" => mini.toggle_playback(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .id("mini-video")
                     .absolute()
                     .inset_0()
                     .when_some(self.frame.clone(), |this, frame| {
-                        this.child(video_image(frame, aspect_ratio, false, 1.0))
+                        this.child(video_image(frame, None, aspect_ratio, false, 1.0))
                     })
                     .when_some(caption.as_deref(), |this, text| {
                         this.child(smart_subtitles::caption(text, true))
@@ -200,21 +219,7 @@ impl Render for MiniPlayer {
                     }))
                     .on_click(cx.listener(|mini, _, _, cx| {
                         if mini.drag_origin.take().is_some() {
-                            let player = mini.player.clone();
-                            let main_window = player
-                                .read_with(cx, |player, _| player.main_window)
-                                .ok();
-                            if let Some(main_window) = main_window {
-                                cx.defer(move |cx| {
-                                    let _ = main_window.update(cx, |_, window, cx| {
-                                        let _ = player.update(cx, |player, cx| {
-                                            if player.playback.ready {
-                                                player.toggle(window, cx);
-                                            }
-                                        });
-                                    });
-                                });
-                            }
+                            mini.toggle_playback(cx);
                         }
                     })),
             )
@@ -288,20 +293,6 @@ impl Render for MiniPlayer {
                             .bg(rgba(0x181819c0))
                             .occlude()
                             .on_click(cx.listener(Self::restore_main)),
-                        )
-                        .child(
-                            icon_button_with_size(
-                                "mini-close",
-                                Icon::Close,
-                                "关闭画中画",
-                                true,
-                                icon_size,
-                            )
-                            .h(px(30.0))
-                            .w(px(30.0))
-                            .bg(rgba(0x181819c0))
-                            .occlude()
-                            .on_click(cx.listener(Self::restore_main)),
                         ),
                 )
             });
@@ -312,8 +303,28 @@ impl Render for MiniPlayer {
 }
 
 impl MiniPlayer {
-    fn restore_main(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn restore_main_window(&mut self, cx: &mut Context<Self>) {
         let _ = self.player.update(cx, |player, cx| player.close_mini(cx));
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        let player = self.player.clone();
+        let main_window = player.read_with(cx, |player, _| player.main_window).ok();
+        if let Some(main_window) = main_window {
+            cx.defer(move |cx| {
+                let _ = main_window.update(cx, |_, window, cx| {
+                    let _ = player.update(cx, |player, cx| {
+                        if player.playback.ready {
+                            player.toggle(window, cx);
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    fn restore_main(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.restore_main_window(cx);
     }
 }
 

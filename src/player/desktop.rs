@@ -9,10 +9,13 @@ mod windows_desktop {
             Foundation::{
                 ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
             },
-            Graphics::Dwm::{
-                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-                DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-                DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
+            Graphics::{
+                Dwm::{
+                    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+                    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
+                },
+                Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
             },
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -24,6 +27,7 @@ mod windows_desktop {
             },
             UI::{
                 Controls::MARGINS,
+                HiDpi::GetDpiForWindow,
                 Shell::{
                     Common::COMDLG_FILTERSPEC, DefSubclassProc, FOS_ALLOWMULTISELECT,
                     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog,
@@ -31,14 +35,15 @@ mod windows_desktop {
                     RemoveWindowSubclass, SIGDN_FILESYSPATH, SetWindowSubclass, Shell_NotifyIconW,
                 },
                 WindowsAndMessaging::{
-                    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetWindowRect, HICON,
-                    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-                    HTTOPLEFT, HTTOPRIGHT, ICON_SMALL, IsIconic, IsZoomed, MF_STRING, PostMessageW,
-                    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-                    SetForegroundWindow, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                    TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_NCCALCSIZE,
-                    WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
+                    AppendMenuW, CreatePopupMenu, DestroyMenu, GWL_STYLE, GetCursorPos,
+                    GetWindowLongW, GetWindowRect, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+                    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_SMALL, IsIconic,
+                    IsZoomed, MF_STRING, MINMAXINFO, PostMessageW, RegisterWindowMessageW, SW_HIDE,
+                    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+                    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_GETICON,
+                    WM_GETMINMAXINFO, WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+                    WM_NULL, WM_RBUTTONUP, WS_THICKFRAME,
                 },
             },
         },
@@ -108,20 +113,32 @@ mod windows_desktop {
                 let _ = RemoveWindowSubclass(hwnd, Some(frame_message), FRAME_SUBCLASS);
             }
         } else if msg == WM_NCCALCSIZE && wparam.0 != 0 && !unsafe { IsZoomed(hwnd).as_bool() } {
-            let params = lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
-            let orig_top = unsafe { (*params).rgrc[0].top };
+            // Keep the client area flush with all four window edges when not maximized so
+            // GPUI's non-client insets do not leave thin unpainted black borders around the video.
+            return LRESULT(0);
+        } else if msg == WM_GETMINMAXINFO {
             let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            unsafe {
-                if (*params).rgrc[0].top > orig_top {
-                    (*params).rgrc[0].top = orig_top;
+            let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            let minmax = lparam.0 as *mut MINMAXINFO;
+            if !minmax.is_null() {
+                unsafe {
+                    (*minmax).ptMinTrackSize.x =
+                        (crate::player::MIN_WINDOW_WIDTH * scale).round() as i32;
+                    (*minmax).ptMinTrackSize.y =
+                        (crate::player::MIN_WINDOW_HEIGHT * scale).round() as i32;
                 }
             }
             return res;
         } else if msg == WM_NCHITTEST {
             let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            if !unsafe { IsZoomed(hwnd).as_bool() }
+            let resizable = (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_THICKFRAME.0) != 0;
+            if resizable
+                && !unsafe { IsZoomed(hwnd).as_bool() }
                 && !unsafe { IsIconic(hwnd).as_bool() }
-                && (hit.0 == HTCLIENT as isize || hit.0 == 0)
+                && matches!(
+                    hit.0 as u32,
+                    HTCLIENT | HTTOP | HTLEFT | HTRIGHT | HTBOTTOM | 0
+                )
             {
                 let mut rect = RECT::default();
                 let has_rect = unsafe {
@@ -134,7 +151,22 @@ mod windows_desktop {
                     .is_ok()
                         || GetWindowRect(hwnd, &mut rect).is_ok()
                 };
+                let mut fullscreen = false;
                 if has_rect {
+                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+                        let m = info.rcMonitor;
+                        fullscreen = rect.left <= m.left
+                            && rect.top <= m.top
+                            && rect.right >= m.right
+                            && rect.bottom >= m.bottom;
+                    }
+                }
+                if has_rect && !fullscreen {
                     let x = (lparam.0 & 0xffff) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
                     let border = 8;
@@ -321,10 +353,12 @@ mod windows_desktop {
         }
 
         pub(in crate::player) fn hide(&self) -> Result<(), String> {
-            unsafe { Shell_NotifyIconW(NIM_ADD, &self.state.icon) }
-                .ok()
-                .map_err(|error| error.to_string())?;
-            self.state.hidden.set(true);
+            if !self.state.hidden.get() {
+                unsafe { Shell_NotifyIconW(NIM_ADD, &self.state.icon) }
+                    .ok()
+                    .map_err(|error| error.to_string())?;
+                self.state.hidden.set(true);
+            }
             unsafe {
                 let _ = ShowWindow(self.state.icon.hWnd, SW_HIDE);
             }

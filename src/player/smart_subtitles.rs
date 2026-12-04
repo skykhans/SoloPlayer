@@ -194,7 +194,7 @@ impl Player {
             && self.path.is_some()
             && self.selected_audio().is_some();
         let busy = self.smart.busy();
-        let enabled = ready && !busy && !self.online_subtitles.busy() && !self.subtitle_loading();
+        let enabled = ready && self.can_edit_subtitles();
         let status = if let Some(error) = &self.smart.error {
             Some(error.as_str())
         } else if busy && !self.smart.live() {

@@ -12,9 +12,7 @@ impl Player {
     pub(super) fn detect_clipboard_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.library.detect_clipboard_links
             || !window.is_window_active()
-            || self.settings.is_some()
-            || self.links.is_some()
-            || self.torrent_picker.is_some()
+            || self.has_modal_overlay()
             || self.clipboard_checked_at.elapsed() < Duration::from_millis(600)
         {
             return;
@@ -51,6 +49,10 @@ impl Player {
     }
 
     pub(super) fn open_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_playback_menu(window);
+        self.close_context_menu();
+        self.home_menu_open = false;
+        self.media_info = None;
         if self.links.is_none() {
             let input = cx.new(|cx| {
                 LinkInput::new(
@@ -61,20 +63,22 @@ impl Player {
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             self.links = Some(input);
         }
-        self.links.as_ref().unwrap().read(cx).focus.focus(window);
+        if let Some(input) = self.links.as_ref() {
+            input.read(cx).focus.focus(window);
+        }
         cx.notify();
     }
 
     fn close_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.links = None;
-        self.torrent_picker
-            .as_ref()
-            .map_or(&self.focus, |picker| &picker.focus)
-            .focus(window);
+        self.restore_focus(window, cx);
         cx.notify();
     }
 
     fn remember_link(&mut self, text: String) {
+        if self.library.incognito {
+            return;
+        }
         self.library.pasted_links.retain(|link| *link != text);
         self.library.pasted_links.insert(0, text);
         self.library.pasted_links.truncate(100);
@@ -85,7 +89,9 @@ impl Player {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        let input = self.links.as_ref().unwrap();
+        let Some(input) = self.links.as_ref() else {
+            return;
+        };
         let text = input.update(cx, |input, cx| {
             let range = replace.then(|| 0..input.text.encode_utf16().count());
             input.focus.focus(window);
@@ -98,7 +104,9 @@ impl Player {
     }
 
     fn play_typed_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.links.as_ref().unwrap();
+        let Some(input) = self.links.as_ref() else {
+            return;
+        };
         let text = input.read(cx).text.trim().to_owned();
         let Some(source) = Source::from_link(&text) else {
             input.update(cx, |input, cx| {
@@ -150,7 +158,12 @@ impl Player {
             .on_key_down(cx.listener(|player, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => player.close_links(window, cx),
-                    "enter" if player.links.as_ref().unwrap().read(cx).marked.is_none() => {
+                    "enter"
+                        if player
+                            .links
+                            .as_ref()
+                            .is_some_and(|input| input.read(cx).marked.is_none()) =>
+                    {
                         player.play_typed_link(window, cx)
                     }
                     "v" if event.keystroke.modifiers.secondary() => {

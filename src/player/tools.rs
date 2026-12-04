@@ -35,11 +35,17 @@ impl Player {
         };
         self.actual_size = (target_scale - 1.0).abs() < f32::EPSILON;
         if !window.is_fullscreen() && !window.is_maximized() {
+            let scale_factor = window.scale_factor().max(1.0);
             let viewport = window.viewport_size();
             let stage = self.stage_bounds.get().size;
             let dimensions = self.media.as_ref().and_then(Media::video_size).map_or_else(
-                || frame.size(0).map(|edge| px(u32::from(edge) as f32)),
-                |(width, height)| size(px(width as f32), px(height as f32)),
+                || frame.size(0).map(|edge| px(u32::from(edge) as f32 / scale_factor)),
+                |(width, height)| {
+                    size(
+                        px(width as f32 / scale_factor),
+                        px(height as f32 / scale_factor),
+                    )
+                },
             );
             let target_dimensions = size(
                 dimensions.width * target_scale,
@@ -64,18 +70,20 @@ impl Player {
     }
 
     pub(super) fn leave_actual_size(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.actual_size) {
-            if let Some(previous) = self.previous_viewport.take()
-                && !window.is_fullscreen()
-                && !window.is_maximized()
-            {
-                resize_window(window, cx, false, move |available| {
-                    size(
-                        previous.width.min(available.width),
-                        previous.height.min(available.height),
-                    )
-                });
-            }
+        let was_actual = std::mem::take(&mut self.actual_size);
+        let previous = self.previous_viewport.take();
+        if let Some(previous) = previous
+            && !window.is_fullscreen()
+            && !window.is_maximized()
+        {
+            resize_window(window, cx, false, move |available| {
+                size(
+                    previous.width.min(available.width),
+                    previous.height.min(available.height),
+                )
+            });
+        }
+        if was_actual || previous.is_some() {
             self.redraw = true;
         }
     }
@@ -97,7 +105,7 @@ impl Player {
     }
 
     pub(super) fn adjust(&mut self, property: &'static CStr, delta: f64, cx: &mut Context<Self>) {
-        self.control(cx, |media| {
+        if self.control(cx, |media| {
             let mut value = media.number(property) + delta;
             if property == c"sub-scale" {
                 value = value.clamp(0.1, 10.0);
@@ -105,7 +113,10 @@ impl Player {
                 value = value.clamp(0.0, 150.0);
             }
             media.set_number(property, value)
-        });
+        }) {
+            self.redraw = true;
+            self.render_wakeup.notify_one();
+        }
     }
 
     pub(super) fn snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -187,17 +198,12 @@ impl Player {
                             &gpui::Image::from_bytes(format, bytes),
                         ));
                     }
-                    player.report_snapshot(message, cx);
+                    player.show_toast(message, cx);
                 }
-                Err(error) => player.report_snapshot(format!("截图失败 · {error}"), cx),
+                Err(error) => player.show_toast(format!("截图失败 · {error}"), cx),
             });
         })
         .detach();
-    }
-
-    fn report_snapshot(&mut self, message: String, cx: &mut Context<Self>) {
-        self.snapshot_notice = Some((message, Instant::now() + Duration::from_secs(3)));
-        cx.notify();
     }
 }
 
@@ -351,10 +357,20 @@ pub(super) fn hide_window_buttons(window: &Window) {
 
 #[cfg(target_os = "windows")]
 pub(super) fn set_window_visible(window: &Window, visible: bool) {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
 
     if let Ok(hwnd) = native_window(window) {
-        let _ = unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE }) };
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            if visible {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    if visible {
+        window.activate_window();
     }
 }
 

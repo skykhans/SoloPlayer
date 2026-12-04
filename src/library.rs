@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io,
+    io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,6 +11,8 @@ use percent_encoding::percent_decode_str;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+pub const HISTORY_LIMIT: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,17 +38,26 @@ impl Source {
 
     fn parse_link(text: &str, allow_thunder: bool) -> Option<Self> {
         let text = text.trim();
-        if text.len() >= 5 && text[..5].eq_ignore_ascii_case("ed2k:") {
+        if text
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ed2k:"))
+        {
             return crate::ed2k::Link::parse(text).map(Self::Ed2k);
         }
         if allow_thunder
-            && text.len() >= 10
-            && text[..10].eq_ignore_ascii_case("thunder://")
-            && let Some(decoded) = decode_thunder_link(&text[10..])
+            && text
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("thunder://"))
+            && let Some(rest) = text.get(10..)
+            && let Some(decoded) = decode_thunder_link(rest)
         {
             return Self::parse_link(&decoded, false);
         }
-        let text = if text.starts_with("magnet:?xt=urn:btih:") && !text.contains('&') {
+        let text = if text
+            .get(..20)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:?xt=urn:btih:"))
+            && !text.contains('&')
+        {
             text.trim_end_matches(['，', '。', '；', '、'])
         } else {
             text
@@ -86,11 +97,25 @@ impl Source {
         matches!(self, Self::File(path) if is_photo(path))
     }
 
+    pub fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::File(path) | Self::Torrent(crate::torrent::Input::File(path), _) => {
+                Some(path.as_path())
+            }
+            _ => None,
+        }
+    }
+
     pub fn same_media(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::File(left), Self::File(right)) => same_path(left, right),
             (Self::Torrent(_, Some(left)), Self::Torrent(_, Some(right))) => {
                 left.info_hash == right.info_hash && left.id == right.id
             }
+            (
+                Self::Torrent(crate::torrent::Input::File(left), None),
+                Self::Torrent(crate::torrent::Input::File(right), None),
+            ) => same_path(left, right),
             (Self::Ed2k(left), Self::Ed2k(right)) => left.hash == right.hash,
             _ => self == other,
         }
@@ -99,7 +124,11 @@ impl Source {
     pub fn same_history_entry(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::File(left), Self::File(right)) if self.is_photo() && other.is_photo() => {
-                left.parent() == right.parent()
+                match (left.parent(), right.parent()) {
+                    (Some(left), Some(right)) => same_path(left, right),
+                    (None, None) => true,
+                    _ => false,
+                }
             }
             _ => self.same_media(other),
         }
@@ -133,12 +162,15 @@ fn decode_thunder_link(encoded: &str) -> Option<String> {
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input
+    let mut clean: Vec<u8> = input
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || clean.len() % 4 == 1 {
         return None;
+    }
+    while !clean.len().is_multiple_of(4) {
+        clean.push(b'=');
     }
     let val = |byte: u8| -> Option<u8> {
         match byte {
@@ -151,7 +183,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks_exact(4) {
+    let chunks = clean.as_chunks::<4>().0;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let is_last = index + 1 == chunks.len();
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -161,8 +195,10 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             if chunk[3] != b'=' {
                 let d = val(chunk[3])?;
                 out.push((c << 6) | d);
+            } else if !is_last {
+                return None;
             }
-        } else if chunk[3] != b'=' {
+        } else if chunk[3] != b'=' || !is_last {
             return None;
         }
     }
@@ -180,7 +216,7 @@ fn url_label(url: &Url) -> String {
         .into_owned()
 }
 
-fn is_torrent(path: &Path) -> bool {
+pub fn is_torrent(path: &Path) -> bool {
     path.extension()
         .and_then(|suffix| suffix.to_str())
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case("torrent"))
@@ -193,17 +229,8 @@ pub fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-pub fn is_photo(path: &Path) -> bool {
-    path.extension()
-        .and_then(|suffix| suffix.to_str())
-        .is_some_and(|suffix| {
-            matches!(
-                suffix.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff"
-            )
-        })
-}
-
+pub const PHOTO_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
+pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub"];
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "ts", "m2ts", "wmv", "rmvb", "flv",
     "ogv", "y4m",
@@ -212,20 +239,56 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "aac", "m4a", "flac", "wav", "ogg", "opus", "aiff", "alac", "wma", "ape", "ac3", "dts",
 ];
 
-pub fn is_video(path: &Path) -> bool {
+fn has_extension(path: &Path, allowed: &[&str]) -> bool {
     path.extension()
         .and_then(|suffix| suffix.to_str())
-        .is_some_and(|suffix| VIDEO_EXTENSIONS.contains(&suffix.to_ascii_lowercase().as_str()))
+        .is_some_and(|suffix| allowed.contains(&suffix.to_ascii_lowercase().as_str()))
+}
+
+pub fn is_photo(path: &Path) -> bool {
+    has_extension(path, PHOTO_EXTENSIONS)
+}
+
+pub fn is_subtitle(path: &Path) -> bool {
+    has_extension(path, SUBTITLE_EXTENSIONS)
+}
+
+pub fn is_video(path: &Path) -> bool {
+    has_extension(path, VIDEO_EXTENSIONS)
+}
+
+pub fn is_audio(path: &Path) -> bool {
+    has_extension(path, AUDIO_EXTENSIONS)
 }
 
 pub fn is_audio_video(path: &Path) -> bool {
-    path.extension()
-        .and_then(|suffix| suffix.to_str())
-        .is_some_and(|suffix| {
-            let suffix = suffix.to_ascii_lowercase();
-            VIDEO_EXTENSIONS.contains(&suffix.as_str())
-                || AUDIO_EXTENSIONS.contains(&suffix.as_str())
-        })
+    is_video(path) || is_audio(path)
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        raw.strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .replace('/', "\\")
+            .to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw.into_owned()
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        normalized_path_key(left) == normalized_path_key(right)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        left == right
+    }
 }
 
 pub fn media_files(folder: &Path, photos_only: bool) -> io::Result<Vec<PathBuf>> {
@@ -411,7 +474,7 @@ pub fn discover_local_videos() -> Vec<PathBuf> {
             break;
         }
     }
-    videos.sort_by(|a, b| file_name(a).to_lowercase().cmp(&file_name(b).to_lowercase()));
+    videos.sort_by_key(|a| file_name(a).to_lowercase());
     videos
 }
 
@@ -427,8 +490,32 @@ pub enum PlayOrder {
 }
 
 impl PlayOrder {
-    pub fn wraps(self) -> bool {
-        matches!(self, Self::RepeatAll | Self::Shuffle)
+    pub const ALL: [Self; 5] = [
+        Self::InOrder,
+        Self::Single,
+        Self::RepeatOne,
+        Self::RepeatAll,
+        Self::Shuffle,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InOrder => "顺序播放",
+            Self::Single => "播完当前停止",
+            Self::RepeatOne => "单曲循环",
+            Self::RepeatAll => "列表循环",
+            Self::Shuffle => "随机播放",
+        }
+    }
+
+    pub fn next_cycle(self) -> Self {
+        match self {
+            Self::InOrder => Self::RepeatAll,
+            Self::RepeatAll => Self::RepeatOne,
+            Self::RepeatOne => Self::Shuffle,
+            Self::Shuffle => Self::Single,
+            Self::Single => Self::InOrder,
+        }
     }
 }
 
@@ -440,6 +527,11 @@ pub struct Queue {
 }
 
 impl Queue {
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.current = None;
+    }
+
     pub fn add(&mut self, source: Source) -> usize {
         if let Some(index) = self.items.iter().position(|item| item.same_media(&source)) {
             return index;
@@ -450,12 +542,12 @@ impl Queue {
 
     /// Appends multiple sources in O(n) time for file paths, returning each item's queue index.
     pub fn add_batch(&mut self, sources: impl IntoIterator<Item = Source>) -> Vec<usize> {
-        let mut file_indices: HashMap<PathBuf, usize> = self
+        let mut file_indices: HashMap<String, usize> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(index, item)| match item {
-                Source::File(path) => Some((path.clone(), index)),
+                Source::File(path) => Some((normalized_path_key(path), index)),
                 _ => None,
             })
             .collect();
@@ -463,11 +555,12 @@ impl Queue {
         for source in sources {
             match &source {
                 Source::File(path) => {
-                    if let Some(&index) = file_indices.get(path) {
+                    let key = normalized_path_key(path);
+                    if let Some(&index) = file_indices.get(&key) {
                         indices.push(index);
                     } else {
                         let index = self.items.len();
-                        file_indices.insert(path.clone(), index);
+                        file_indices.insert(key, index);
                         self.items.push(source);
                         indices.push(index);
                     }
@@ -618,6 +711,26 @@ impl SnapshotFormat {
 }
 
 impl AspectRatio {
+    pub const ALL: [Self; 6] = [
+        Self::Original,
+        Self::Fill,
+        Self::Wide,
+        Self::Standard,
+        Self::Ultrawide,
+        Self::Square,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "原始",
+            Self::Fill => "铺满",
+            Self::Wide => "16:9",
+            Self::Standard => "4:3",
+            Self::Square => "1:1",
+            Self::Ultrawide => "21:9",
+        }
+    }
+
     pub fn dimensions(self) -> Option<(i32, i32)> {
         match self {
             Self::Original | Self::Fill => None,
@@ -638,6 +751,7 @@ pub struct Library {
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
+    pub slide_seconds: u64,
     pub window_size: Option<(f32, f32)>,
     pub subtitle_language: String,
     pub aspect_ratio: AspectRatio,
@@ -669,6 +783,7 @@ impl Default for Library {
             volume: 80.0,
             muted: false,
             speed: 1.0,
+            slide_seconds: 5,
             window_size: None,
             subtitle_language: String::new(),
             aspect_ratio: AspectRatio::default(),
@@ -709,19 +824,59 @@ impl Library {
 
     pub fn load(path: &Path) -> io::Result<Self> {
         match File::open(path) {
-            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Ok(file) => {
+                let mut library: Self = serde_json::from_reader(BufReader::new(file))?;
+                library.sanitize();
+                Ok(library)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let directory = path.parent().expect("library directory");
+        let directory = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "library directory"))?;
         fs::create_dir_all(directory)?;
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(file.as_file_mut(), self)?;
+        {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            serde_json::to_writer(&mut writer, &sanitized)?;
+            writer.flush()?;
+        }
+        file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
+    }
+
+    fn sanitize(&mut self) {
+        if !self.volume.is_finite() {
+            self.volume = 80.0;
+        }
+        self.volume = self.volume.clamp(0.0, 100.0);
+        if !self.speed.is_finite() || self.speed <= 0.0 {
+            self.speed = 1.0;
+        }
+        if self.slide_seconds == 0 {
+            self.slide_seconds = 5;
+        }
+        if let Some((w, h)) = self.window_size
+            && (!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0)
+        {
+            self.window_size = None;
+        }
+        for entry in &mut self.history {
+            if !entry.seconds.is_finite() || entry.seconds < 0.0 {
+                entry.seconds = 0.0;
+            }
+            if !entry.duration.is_finite() || entry.duration < 0.0 {
+                entry.duration = 0.0;
+            }
+        }
     }
 
     pub fn resume_position(&self, source: &Source) -> f64 {
@@ -738,7 +893,10 @@ impl Library {
 
     pub fn album_photo(&self, folder: &Path) -> Option<&Path> {
         self.history.iter().find_map(|entry| match &entry.source {
-            Source::File(path) if entry.source.is_photo() && path.parent() == Some(folder) => {
+            Source::File(path)
+                if entry.source.is_photo()
+                    && path.parent().is_some_and(|parent| same_path(parent, folder)) =>
+            {
                 Some(path.as_path())
             }
             _ => None,
@@ -754,6 +912,16 @@ impl Library {
         if self.incognito {
             return;
         }
+        let seconds = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        let duration = if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        };
         self.remove_history(source);
         let played_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -767,7 +935,7 @@ impl Library {
                 played_at,
             },
         );
-        self.history.truncate(200);
+        self.history.truncate(HISTORY_LIMIT);
     }
 }
 
@@ -1001,6 +1169,51 @@ mod tests {
             Source::from_link(thunder),
             Some(Source::Remote(url)) if url.as_str() == "http://example.com/video.mp4"
         ));
+        // Unpadded base64 thunder link must also decode cleanly.
+        let unpadded = "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vdmlkZW8ubXA0Wlo";
+        assert!(matches!(
+            Source::from_link(unpadded),
+            Some(Source::Remote(url)) if url.as_str() == "http://example.com/video.mp4"
+        ));
         assert!(Source::from_link("thunder://invalid!!").is_none());
+        // Multi-byte UTF-8 input must never panic on prefix checks.
+        assert!(Source::from_link("中文测试链接不会崩溃").is_none());
+        assert!(Source::from_link("🎬🎬🎬测试").is_none());
+    }
+
+    #[test]
+    fn sanitizes_non_finite_floats_and_persists_slide_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let mut library = Library {
+            volume: f64::NAN,
+            speed: f64::INFINITY,
+            slide_seconds: 10,
+            ..Library::default()
+        };
+        library.record(&Source::File("clip.mp4".into()), f64::NAN, f64::INFINITY);
+        library.save(&path).unwrap();
+        let loaded = Library::load(&path).unwrap();
+        assert_eq!(loaded.volume, 80.0);
+        assert_eq!(loaded.speed, 1.0);
+        assert_eq!(loaded.slide_seconds, 10);
+        assert_eq!(loaded.history[0].seconds, 0.0);
+        assert_eq!(loaded.history[0].duration, 0.0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_paths_deduplicate_case_insensitively() {
+        let mut queue = Queue::default();
+        let first = Source::File(PathBuf::from(r"C:\Videos\Movie.MP4"));
+        let second = Source::File(PathBuf::from(r"c:\videos\movie.mp4"));
+        let indices = queue.add_batch([first.clone(), second.clone()]);
+        assert_eq!(indices, vec![0, 0]);
+        assert_eq!(queue.items.len(), 1);
+        assert!(first.same_media(&second));
+
+        let mut library = Library::default();
+        library.record(&first, 25.0, 100.0);
+        assert_eq!(library.resume_position(&second), 25.0);
     }
 }

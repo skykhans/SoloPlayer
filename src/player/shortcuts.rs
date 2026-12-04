@@ -120,6 +120,13 @@ pub(crate) fn bind(library: &Library, cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-q", crate::Quit, None)]);
 }
 
+pub(super) fn hint(id: &str, library: &Library) -> Option<String> {
+    SHORTCUTS
+        .iter()
+        .find(|shortcut| shortcut.id == id)
+        .map(|shortcut| label(shortcut.key(library)))
+}
+
 pub(super) fn label(key: &str) -> String {
     let Ok(stroke) = Keystroke::parse(key) else {
         return key.to_owned();

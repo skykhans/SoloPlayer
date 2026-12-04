@@ -44,11 +44,12 @@ impl Media {
             CString::new(Self::file_location(&temp)?).map_err(|error| error.to_string())?;
         let audio = match &format {
             ExportFormat::Audio(track) | ExportFormat::Speech { track, .. } => Some(*track),
-            ExportFormat::Video(video) => video.audio_track,
+            ExportFormat::Video(video) if !video.gif => video.audio_track,
+            ExportFormat::Video(_) => None,
         };
         let audio_id =
             CString::new(audio.map_or_else(|| "no".into(), |id| id.to_string())).unwrap();
-        let media = Self::create(api.clone())?;
+        let mut media = Self::create(api.clone())?;
         for (name, value) in [
             (c"config", c"no"),
             (c"sub", c"no"),
@@ -88,8 +89,11 @@ impl Media {
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            let event = media.wait_event(0.1);
-            match event.id {
+            let (event_id, event_data) = {
+                let event = media.wait_event(0.1);
+                (event.id, event.data)
+            };
+            match event_id {
                 EVENT_FILE_LOADED => {
                     if media.property(c"current-tracks/audio/id", FORMAT_INT64) != audio {
                         return Err("无法读取所选音轨".into());
@@ -101,14 +105,17 @@ impl Media {
                     }
                 }
                 EVENT_NONE => {
-                    if let ExportFormat::Video(video) = &format {
+                    if let ExportFormat::Video(video) = &format
+                        && video.length.is_finite()
+                        && video.length > 0.0
+                    {
                         let elapsed = media.number(c"time-pos") - video.start;
                         let percent = (elapsed / video.length * 100.0).clamp(0.0, 99.0);
                         progress.fetch_max(percent as u8, Ordering::Relaxed);
                     }
                 }
                 EVENT_END_FILE => {
-                    if media.end_reason(event)? == END_FILE_EOF {
+                    if media.end_reason_data(event_data)? == END_FILE_EOF {
                         break;
                     }
                     return Err("编码中断".into());
@@ -147,7 +154,7 @@ impl Media {
     }
 
     fn verify_mp4_frame(api: Arc<Mpv>, path: &Path, cancelled: &AtomicBool) -> Result<()> {
-        let media = Self::create(api)?;
+        let mut media = Self::create(api)?;
         for (name, value) in [
             (c"config", c"no"),
             (c"audio", c"no"),
@@ -161,14 +168,28 @@ impl Media {
         }
         media.initialize()?;
         media.load_file(&Self::file_location(path)?)?;
+        let mut decoded_frame = false;
         // libmpv can finish encoding a one-frame clip whose MP4 has no playable video.
         while !cancelled.load(Ordering::Relaxed) {
-            let event = media.wait_event(0.1);
-            match event.id {
-                EVENT_END_FILE if matches!(media.end_reason(event), Ok(END_FILE_EOF)) => {
-                    return Ok(());
+            let (event_id, event_data) = {
+                let event = media.wait_event(0.1);
+                (event.id, event.data)
+            };
+            match event_id {
+                EVENT_PLAYBACK_RESTART => {
+                    if media.video_size().is_some() {
+                        decoded_frame = true;
+                    }
                 }
-                EVENT_END_FILE | EVENT_SHUTDOWN => return Err("导出的 MP4 没有可播放的画面".into()),
+                EVENT_END_FILE => {
+                    if matches!(media.end_reason_data(event_data), Ok(END_FILE_EOF))
+                        && (decoded_frame || media.video_size().is_some())
+                    {
+                        return Ok(());
+                    }
+                    return Err("导出的 MP4 没有可播放的画面".into());
+                }
+                EVENT_SHUTDOWN => return Err("导出的 MP4 没有可播放的画面".into()),
                 _ => {}
             }
         }
@@ -176,6 +197,9 @@ impl Media {
     }
 
     fn configure_clip(&self, start: f64, length: f64) -> Result<()> {
+        if !start.is_finite() || start < 0.0 || !length.is_finite() || length <= 0.0 {
+            return Err("导出时间范围无效".into());
+        }
         self.set_option(c"hr-seek", c"yes")?;
         self.set_option(c"start", &CString::new(start.to_string()).unwrap())?;
         self.set_option(c"length", &CString::new(length.to_string()).unwrap())
@@ -184,7 +208,15 @@ impl Media {
     fn configure_video_export(&self, video: &VideoExport) -> Result<()> {
         let video_id = CString::new(video.video_track.to_string()).unwrap();
         let (width, height) = video.size;
-        let mut filters = Self::rotation_filters(video.rotation);
+        if width <= 0 || height <= 0 {
+            return Err("导出分辨率无效".into());
+        }
+        let (width, height) = if video.gif {
+            (width, height)
+        } else {
+            ((width & !1).max(2), (height & !1).max(2))
+        };
+        let mut filters = Self::rotation_filters(video.rotation.rem_euclid(360));
         if !filters.is_empty() {
             filters.push(',');
         }

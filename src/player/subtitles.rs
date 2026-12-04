@@ -150,8 +150,7 @@ impl Player {
     }
 
     fn subtitle_tracks(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let can_import =
-            !self.subtitle_loading() && !self.smart.busy() && !self.online_subtitles.busy();
+        let can_import = self.can_edit_subtitles();
         div()
             .flex()
             .flex_1()

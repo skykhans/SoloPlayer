@@ -35,7 +35,6 @@ pub struct WhisperServer {
 #[derive(Clone, Copy)]
 pub struct WhisperEndpoint {
     port: u16,
-    started: Instant,
 }
 
 impl WhisperServer {
@@ -99,10 +98,7 @@ impl WhisperServer {
             .map_err(|error| format!("无法启动 Whisper 识别进程 · {error}"))?;
         Ok(Self {
             child,
-            endpoint: WhisperEndpoint {
-                port,
-                started: Instant::now(),
-            },
+            endpoint: WhisperEndpoint { port },
         })
     }
 
@@ -280,7 +276,10 @@ async fn generate(
     let mut cues = Vec::new();
     while start < end {
         let length = (end - start).min(step);
-        let exported = Media::export(
+        if length < 0.05 {
+            break;
+        }
+        let exported = match Media::export(
             source.engine.clone(),
             &source.path,
             &wav,
@@ -291,10 +290,14 @@ async fn generate(
             },
             cancelled,
             &AtomicU8::new(0),
-        )
-        .map_err(|error| format!("无法提取识别音频 · {error}"))?;
-        if exported.is_none() {
-            return Err("已取消智能字幕".into());
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err("已取消智能字幕".into()),
+            Err(error) if start > 0.0 && error == "未生成媒体数据" => break,
+            Err(error) => return Err(format!("无法提取识别音频 · {error}")),
+        };
+        if exported == 0 {
+            break;
         }
         let audio = fs::read(&wav).map_err(|error| error.to_string())?;
         fs::remove_file(&wav).map_err(|error| error.to_string())?;
@@ -326,7 +329,9 @@ async fn recognize(client: &Client, audio: Vec<u8>, source: &Source) -> Result<V
     }
 
     let endpoint = format!("http://127.0.0.1:{}", source.whisper.port);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        let within_deadline = Instant::now() < deadline;
         match client
             .get(&endpoint)
             .timeout(Duration::from_secs(1))
@@ -334,10 +339,13 @@ async fn recognize(client: &Client, audio: Vec<u8>, source: &Source) -> Result<V
             .await
         {
             Ok(response) if response.status().is_success() => break,
-            Err(error)
-                if error.is_connect()
-                    && source.whisper.started.elapsed() < Duration::from_secs(30) =>
+            Ok(response)
+                if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && within_deadline =>
             {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) if (error.is_connect() || error.is_timeout()) && within_deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             _ => return Err("Whisper 识别进程未就绪，请检查本地模型和组件".into()),

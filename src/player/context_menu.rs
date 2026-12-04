@@ -47,6 +47,7 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stage_click = None;
         self.close_playback_menu(window);
         self.context_menu = Some(ContextMenu {
             position,
@@ -67,14 +68,17 @@ impl Player {
     ) -> impl IntoElement {
         let viewport = window.viewport_size();
         let fullscreen = window.is_fullscreen();
-        let has_video = self.frame.is_some() && self.playback.video && !self.album_art;
+        let has_video = self.is_active_video();
+        let has_visual = self.has_visual();
         let has_frame = self.frame.is_some();
         let is_photo = self.slide.is_some();
         let has_local_file = self.path.is_some();
+        let hint = |id: &str| super::shortcuts::hint(id, &self.library);
 
-        // 16 rows (17 when local file) + 5 dividers + padding
-        let row_count = 16.0 + if has_local_file { 1.0 } else { 0.0 };
-        let menu_height = row_count * ROW_HEIGHT + 5.0 * 9.0 + 12.0;
+        // 17 rows (18 when local file) + 4 dividers + padding
+        let row_count = 17.0 + if has_local_file { 1.0 } else { 0.0 };
+        let max_menu_height = (f32::from(viewport.height) - 16.0).max(ROW_HEIGHT);
+        let menu_height = (row_count * ROW_HEIGHT + 4.0 * 9.0 + 12.0).min(max_menu_height);
         let left_f = f32::from(menu.position.x)
             .min((f32::from(viewport.width) - MENU_WIDTH - 8.0).max(8.0))
             .max(8.0);
@@ -95,6 +99,8 @@ impl Player {
             .left(px(left_f))
             .top(px(top_f))
             .w(px(MENU_WIDTH))
+            .max_h(px(max_menu_height))
+            .overflow_y_scroll()
             .rounded_xl()
             .border_1()
             .border_color(gpui::rgba(0xffffff1a))
@@ -128,7 +134,7 @@ impl Player {
             menu_action_row(
                 "ctx-toggle-play",
                 play_label,
-                Some("空格"),
+                hint("Toggle"),
                 self.playback.ready || is_photo,
                 cx,
             )
@@ -144,7 +150,7 @@ impl Player {
             menu_action_row(
                 "ctx-fullscreen",
                 if fullscreen { "退出全屏" } else { "全屏" },
-                Some("Ctrl+Enter"),
+                hint("Fullscreen"),
                 true,
                 cx,
             )
@@ -184,11 +190,11 @@ impl Player {
                 } else {
                     "画中画"
                 },
-                Some("I"),
-                has_video && !is_photo,
+                hint("PictureInPicture"),
+                has_video,
                 cx,
             )
-            .when(has_video && !is_photo, |this| {
+            .when(has_video, |this| {
                 this.on_click(cx.listener(|player, _, window, cx| {
                     player.context_menu = None;
                     player.picture_in_picture(window, cx);
@@ -198,7 +204,7 @@ impl Player {
         panel = panel.child(menu_divider());
 
         // Row 5: 画质增强
-        let enhanced = self.picture().enhanced;
+        let enhanced = has_video && self.picture().enhanced;
         panel = panel.child(
             menu_action_row(
                 "ctx-enhance",
@@ -207,7 +213,7 @@ impl Player {
                 } else {
                     "画质增强"
                 },
-                Some("F9"),
+                hint("ToggleEnhance"),
                 has_video,
                 cx,
             )
@@ -267,21 +273,20 @@ impl Player {
 
         // Row 11: 截图
         panel = panel.child(
-            menu_action_row("ctx-snapshot", "截图", Some("F8"), has_frame, cx).when(
-                has_frame,
-                |this| {
+            menu_action_row("ctx-snapshot", "截图", hint("Snapshot"), has_visual && has_frame, cx)
+                .when(has_visual && has_frame, |this| {
                     this.on_click(cx.listener(|player, _, window, cx| {
                         player.context_menu = None;
                         player.snapshot(window, cx);
                         cx.notify();
                     }))
-                },
-            ),
+                }),
         );
+        let can_export = self.can_export_video();
         // Row 12: 截取视频
         panel = panel.child(
-            menu_action_row("ctx-trim-video", "截取视频", None, has_video, cx).when(
-                has_video,
+            menu_action_row("ctx-trim-video", "截取视频", None, can_export, cx).when(
+                can_export,
                 |this| {
                     this.on_click(cx.listener(|player, _, window, cx| {
                         player.context_menu = None;
@@ -292,8 +297,8 @@ impl Player {
         );
         // Row 13: 导出视频
         panel = panel.child(
-            menu_action_row("ctx-export-video", "导出视频", None, has_video, cx).when(
-                has_video,
+            menu_action_row("ctx-export-video", "导出视频", None, can_export, cx).when(
+                can_export,
                 |this| {
                     this.on_click(cx.listener(|player, _, window, cx| {
                         player.context_menu = None;
@@ -302,10 +307,10 @@ impl Player {
                 },
             ),
         );
-        // Row 14: 截取GIF
+        // Row 14: 导出 GIF
         panel = panel.child(
-            menu_action_row("ctx-export-gif", "截取GIF", None, has_video, cx).when(
-                has_video,
+            menu_action_row("ctx-export-gif", "导出 GIF", None, can_export, cx).when(
+                can_export,
                 |this| {
                     this.on_click(cx.listener(|player, _, window, cx| {
                         player.context_menu = None;
@@ -343,7 +348,7 @@ impl Player {
         );
         // Row 16/17: 设置
         panel = panel.child(
-            menu_action_row("ctx-settings", "设置", Some("F2"), true, cx).on_click(
+            menu_action_row("ctx-settings", "设置", hint("OpenSettings"), true, cx).on_click(
                 cx.listener(|player, _, window, cx| {
                     player.context_menu = None;
                     player.open_settings(window, cx);
@@ -360,10 +365,28 @@ impl Player {
                 ContextSubmenu::PlayOrder => 6.0 + 9.0 * ROW_HEIGHT + 2.0 * 9.0,
                 ContextSubmenu::AbLoop => 6.0 + 10.0 * ROW_HEIGHT + 2.0 * 9.0,
             };
+            let estimated_height = match sub {
+                ContextSubmenu::Open => 3.0 * ROW_HEIGHT + 12.0,
+                ContextSubmenu::Aspect => 16.0 * ROW_HEIGHT + 2.0 * 9.0 + 12.0,
+                ContextSubmenu::Audio => {
+                    let tracks = self.audio_tracks.len();
+                    let divider = if tracks > 0 { 9.0 } else { 0.0 };
+                    ((1 + tracks) as f32) * ROW_HEIGHT + divider + 12.0
+                }
+                ContextSubmenu::Subtitles => {
+                    let tracks = self.subtitles.len();
+                    let divider = if tracks > 0 { 9.0 } else { 0.0 };
+                    ((3 + tracks) as f32) * ROW_HEIGHT + divider + 12.0
+                }
+                ContextSubmenu::PlayOrder => 5.0 * ROW_HEIGHT + 12.0,
+                ContextSubmenu::AbLoop => 3.0 * ROW_HEIGHT + 9.0 + 12.0,
+            };
+            let max_height = (f32::from(viewport.height) - 16.0).max(ROW_HEIGHT);
+            let clamped_height = estimated_height.min(max_height);
             let sub_top = (top_f + offset_y)
-                .min((f32::from(viewport.height) - 260.0).max(8.0))
+                .min((f32::from(viewport.height) - clamped_height - 8.0).max(8.0))
                 .max(8.0);
-            self.render_context_submenu(sub, submenu_left, sub_top, cx)
+            self.render_context_submenu(sub, submenu_left, sub_top, max_height, cx)
         });
 
         div()
@@ -393,6 +416,7 @@ impl Player {
         sub: ContextSubmenu,
         left: f32,
         top: f32,
+        max_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let box_div = div()
@@ -401,6 +425,8 @@ impl Player {
             .left(px(left))
             .top(px(top))
             .w(px(SUBMENU_WIDTH))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
             .rounded_xl()
             .border_1()
             .border_color(gpui::rgba(0xffffff1a))
@@ -414,6 +440,7 @@ impl Player {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
+        let hint = |id: &str| super::shortcuts::hint(id, &self.library);
         match sub {
             ContextSubmenu::Open => box_div
                 .child(
@@ -421,7 +448,7 @@ impl Player {
                         "ctx-sub-open-file",
                         None,
                         "打开媒体",
-                        Some("Ctrl+O"),
+                        hint("Open"),
                         false,
                         true,
                     )
@@ -442,7 +469,7 @@ impl Player {
                         "ctx-sub-open-link",
                         None,
                         "打开链接",
-                        Some("Ctrl+Shift+O"),
+                        hint("OpenLink"),
                         false,
                         true,
                     )
@@ -454,33 +481,34 @@ impl Player {
             ContextSubmenu::Aspect => {
                 let current = self.library.aspect_ratio;
                 let picture = self.picture();
-                let has_video = self.frame.is_some() && self.playback.video && !self.album_art;
+                let has_video = self.is_active_video();
+                let has_visual = self.has_visual();
+                let can_zoom_in = has_visual && self.picture_zoom < 1.999;
+                let can_zoom_out = has_visual && self.picture_zoom > 0.501;
+                let can_reset = has_visual
+                    || current != AspectRatio::Original
+                    || (self.picture_zoom - 1.0).abs() > 0.001;
                 box_div
                     .children(
-                        [
-                            (AspectRatio::Original, "原始"),
-                            (AspectRatio::Fill, "铺满"),
-                            (AspectRatio::Wide, "16:9"),
-                            (AspectRatio::Standard, "4:3"),
-                            (AspectRatio::Ultrawide, "21:9"),
-                            (AspectRatio::Square, "1:1"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (ratio, label))| {
-                            submenu_item(
-                                ("ctx-aspect-item", index),
-                                None,
-                                label,
-                                None,
-                                current == ratio,
-                                true,
-                            )
-                            .on_click(cx.listener(move |player, _, window, cx| {
-                                player.context_menu = None;
-                                player.set_aspect_ratio(ratio, window, cx);
-                            }))
-                        }),
+                        AspectRatio::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, ratio)| {
+                                submenu_item(
+                                    ("ctx-aspect-item", index),
+                                    None,
+                                    ratio.label(),
+                                    None,
+                                    has_video && current == ratio,
+                                    has_video,
+                                )
+                                .when(has_video, |this| {
+                                    this.on_click(cx.listener(move |player, _, window, cx| {
+                                        player.context_menu = None;
+                                        player.set_aspect_ratio(ratio, window, cx);
+                                    }))
+                                })
+                            }),
                     )
                     .child(menu_divider())
                     .child(
@@ -488,11 +516,11 @@ impl Player {
                             "ctx-rotate-left",
                             None,
                             "向左旋转 90°",
-                            Some("Shift+R"),
+                            hint("RotateLeft"),
                             false,
-                            self.frame.is_some(),
+                            has_visual,
                         )
-                        .when(self.frame.is_some(), |this| {
+                        .when(has_visual, |this| {
                             this.on_click(cx.listener(|player, _, window, cx| {
                                 player.context_menu = None;
                                 player.rotate(Some(-90), window, cx);
@@ -504,11 +532,11 @@ impl Player {
                             "ctx-rotate-right",
                             None,
                             "向右旋转 90°",
-                            Some("R"),
+                            hint("RotateRight"),
                             false,
-                            self.frame.is_some(),
+                            has_visual,
                         )
-                        .when(self.frame.is_some(), |this| {
+                        .when(has_visual, |this| {
                             this.on_click(cx.listener(|player, _, window, cx| {
                                 player.context_menu = None;
                                 player.rotate(Some(90), window, cx);
@@ -521,7 +549,7 @@ impl Player {
                             None,
                             "水平翻转",
                             None,
-                            picture.flip_horizontal,
+                            has_video && picture.flip_horizontal,
                             has_video,
                         )
                         .when(has_video, |this| {
@@ -539,7 +567,7 @@ impl Player {
                             None,
                             "垂直翻转",
                             None,
-                            picture.flip_vertical,
+                            has_video && picture.flip_vertical,
                             has_video,
                         )
                         .when(has_video, |this| {
@@ -572,8 +600,8 @@ impl Player {
                             "ctx-actual-size",
                             None,
                             "100% 原始尺寸",
-                            Some("Z"),
-                            self.actual_size,
+                            hint("ActualSize"),
+                            has_video && self.actual_size,
                             has_video,
                         )
                         .when(has_video, |this| {
@@ -606,9 +634,9 @@ impl Player {
                             format!("放大画面 ({:.0}%)", self.picture_zoom * 100.0),
                             None,
                             false,
-                            has_video,
+                            can_zoom_in,
                         )
-                        .when(has_video, |this| {
+                        .when(can_zoom_in, |this| {
                             this.on_click(cx.listener(|player, _, _, cx| {
                                 player.context_menu = None;
                                 player.set_picture_zoom(player.picture_zoom + 0.1, cx);
@@ -622,9 +650,9 @@ impl Player {
                             "缩小画面",
                             None,
                             false,
-                            has_video,
+                            can_zoom_out,
                         )
-                        .when(has_video, |this| {
+                        .when(can_zoom_out, |this| {
                             this.on_click(cx.listener(|player, _, _, cx| {
                                 player.context_menu = None;
                                 player.set_picture_zoom(player.picture_zoom - 0.1, cx);
@@ -639,45 +667,33 @@ impl Player {
                             "恢复默认画面",
                             None,
                             false,
-                            has_video
-                                || current != AspectRatio::Original
-                                || (self.picture_zoom - 1.0).abs() > 0.001,
+                            can_reset,
                         )
-                        .when(
-                            has_video
-                                || current != AspectRatio::Original
-                                || (self.picture_zoom - 1.0).abs() > 0.001,
-                            |this| {
-                                this.on_click(cx.listener(|player, _, window, cx| {
-                                    player.context_menu = None;
-                                    player.change_picture(cx, |picture| {
-                                        *picture = crate::media::Picture::default();
-                                    });
-                                    player.set_aspect_ratio(AspectRatio::Original, window, cx);
-                                    player.set_picture_zoom(1.0, cx);
-                                    player.set_window_scale(None, window, cx);
-                                }))
-                            },
-                        ),
+                        .when(can_reset, |this| {
+                            this.on_click(cx.listener(|player, _, window, cx| {
+                                player.context_menu = None;
+                                player.reset_picture(window, cx);
+                            }))
+                        }),
                     )
             }
             ContextSubmenu::PlayOrder => {
                 let current = self.queue.order;
                 box_div.children(
                     [
-                        (PlayOrder::InOrder, Icon::PlayInOrder, "顺序播放"),
-                        (PlayOrder::RepeatAll, Icon::RepeatAll, "列表循环"),
-                        (PlayOrder::RepeatOne, Icon::RepeatOne, "单曲循环"),
-                        (PlayOrder::Single, Icon::PlaySingle, "单个播放"),
-                        (PlayOrder::Shuffle, Icon::Shuffle, "随机播放"),
+                        (PlayOrder::InOrder, Icon::PlayInOrder),
+                        (PlayOrder::RepeatAll, Icon::RepeatAll),
+                        (PlayOrder::RepeatOne, Icon::RepeatOne),
+                        (PlayOrder::Single, Icon::PlaySingle),
+                        (PlayOrder::Shuffle, Icon::Shuffle),
                     ]
                     .into_iter()
                     .enumerate()
-                    .map(|(index, (order, icon, label))| {
+                    .map(|(index, (order, icon))| {
                         submenu_item(
                             ("ctx-order-item", index),
                             Some(icon),
-                            label,
+                            order.label(),
                             None,
                             current == order,
                             true,
@@ -690,7 +706,7 @@ impl Player {
                 )
             }
             ContextSubmenu::AbLoop => {
-                let enabled = self.playback.ready && self.slide.is_none();
+                let enabled = self.can_ab_loop();
                 let a_label = self
                     .ab_loop_a
                     .map_or_else(|| "设为 A 点".to_owned(), |t| format!("设为 A 点 · {}", clock(t)));
@@ -743,17 +759,14 @@ impl Player {
                     )
             }
             ContextSubmenu::Audio => {
+                let muted = self.library.muted;
                 let mut list = box_div.child(
                     submenu_item(
                         "ctx-mute",
-                        Some(if self.muted {
-                            Icon::Muted
-                        } else {
-                            Icon::Volume
-                        }),
-                        if self.muted { "取消静音" } else { "静音" },
-                        Some("M"),
-                        self.muted,
+                        Some(if muted { Icon::Muted } else { Icon::Volume }),
+                        if muted { "取消静音" } else { "静音" },
+                        hint("Mute"),
+                        muted,
                         self.slide.is_none(),
                     )
                     .when(self.slide.is_none(), |this| {
@@ -781,6 +794,7 @@ impl Player {
                                     && let Some(media) = &player.media
                                 {
                                     player.audio_tracks = media.audio_tracks();
+                                    player.smart_seek();
                                 }
                             }))
                         }),
@@ -790,6 +804,9 @@ impl Player {
             }
             ContextSubmenu::Subtitles => {
                 let enabled = self.playback.ready && self.slide.is_none();
+                let has_subtitle = !self.subtitles.is_empty() || self.smart.live();
+                let can_toggle = enabled && has_subtitle;
+                let can_import = enabled && self.can_edit_subtitles();
                 let mut list = box_div
                     .child(
                         submenu_item(
@@ -801,10 +818,10 @@ impl Player {
                                 "显示字幕"
                             },
                             None,
-                            self.subtitle_visible && enabled,
-                            enabled,
+                            self.subtitle_visible && can_toggle,
+                            can_toggle,
                         )
-                        .when(enabled, |this| {
+                        .when(can_toggle, |this| {
                             this.on_click(cx.listener(|player, _, _, cx| {
                                 player.context_menu = None;
                                 player.toggle_subtitle_visibility(cx);
@@ -816,7 +833,7 @@ impl Player {
                             "ctx-sub-panel",
                             None,
                             "打开字幕面板",
-                            Some("S"),
+                            hint("ShowSubtitles"),
                             false,
                             enabled,
                         )
@@ -838,9 +855,9 @@ impl Player {
                             "加载本地字幕",
                             None,
                             false,
-                            enabled,
+                            can_import,
                         )
-                        .when(enabled, |this| {
+                        .when(can_import, |this| {
                             this.on_click(cx.listener(|player, _, window, cx| {
                                 player.context_menu = None;
                                 player.pick(Picker::Subtitle, window, cx);
@@ -848,6 +865,7 @@ impl Player {
                         }),
                     );
                 if !self.subtitles.is_empty() {
+                    let tracks_enabled = !self.subtitle_loading();
                     list = list.child(menu_divider()).children(
                         self.subtitles.iter().enumerate().map(|(index, track)| {
                             let id = track.id;
@@ -856,20 +874,15 @@ impl Player {
                                 None,
                                 track.label.clone(),
                                 None,
-                                self.subtitle_visible && track.selected,
-                                true,
+                                self.subtitle_visible && track.selected && !self.smart.live(),
+                                tracks_enabled,
                             )
-                            .on_click(cx.listener(move |player, _, _, cx| {
-                                player.context_menu = None;
-                                if player.control(cx, |media| {
-                                    media.select_subtitle(id)?;
-                                    media.show_subtitles(true)
-                                }) && let Some(media) = &player.media
-                                {
-                                    player.subtitle_visible = true;
-                                    player.subtitles = media.subtitles();
-                                }
-                            }))
+                            .when(tracks_enabled, |this| {
+                                this.on_click(cx.listener(move |player, _, _, cx| {
+                                    player.context_menu = None;
+                                    player.select_subtitle(id, cx);
+                                }))
+                            })
                         }),
                     );
                 }
@@ -893,9 +906,7 @@ impl Player {
             Source::File(path) => path.display().to_string(),
             _ => source.label(),
         });
-        let duration = self
-            .playback
-            .ready
+        let duration = (self.playback.ready && self.slide.is_none())
             .then(|| clock(self.playback.duration));
 
         let audio_summary = if self.audio_tracks.is_empty() {
@@ -1096,7 +1107,7 @@ fn submenu_trigger(
 fn menu_action_row(
     id: &'static str,
     label: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<String>,
     enabled: bool,
     cx: &Context<Player>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1133,7 +1144,7 @@ fn submenu_item(
     id: impl Into<ElementId>,
     icon: Option<Icon>,
     label: impl Into<SharedString>,
-    shortcut: Option<&'static str>,
+    shortcut: Option<String>,
     selected: bool,
     enabled: bool,
 ) -> gpui::Stateful<gpui::Div> {
